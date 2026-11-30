@@ -1,0 +1,415 @@
+"""Research agents: destination scout, review analyst (ratings + tips), days advisor."""
+from __future__ import annotations
+
+import math
+import re
+from datetime import date
+
+from .. import memory
+from ..tools import places as places_tool
+from ..tools import reviews as reviews_tool
+from ..tools.geo import geocode_one, haversine_km, reverse
+from .base import Agent, TripContext
+
+TAG_WORDS = {
+    "waterfall": ["falls", "waterfall"], "viewpoint": ["view", "peak", "hill", "top", "point", "mount", "sunset", "sunrise"],
+    "trek": ["trek", "peak", "hill", "caves", "cave"], "wildlife": ["sanctuary", "wildlife", "national park", "safari", "tiger", "elephant", "bird"],
+    "water": ["lake", "dam", "backwater", "beach", "island", "dweep", "river", "boating"], "culture": ["temple", "church", "mosque", "fort", "palace", "museum", "jain", "monastery", "heritage"],
+    "nature": ["garden", "plantation", "estate", "forest", "valley", "meadow", "tea", "coffee", "spice"], "market": ["market", "bazaar", "street", "shopping"],
+    "experience": ["treehouse", "stay", "tour", "camp", "zipline", "adventure", "ride"],
+}
+
+
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+
+def _month_idx(word: str) -> int | None:
+    w = word.lower()[:3]
+    for i, m in enumerate(MONTHS):
+        if m.startswith(w):
+            return i
+    return None
+
+
+def closed_months(text: str) -> set[int]:
+    """'closed from November to April' -> {10, 11, 0, 1, 2, 3} (0 = January)."""
+    out: set[int] = set()
+    for m in re.finditer(r"(?:closed|shut|inaccessible|not open)[^.]{0,40}?(?:from|between)?\s*([A-Za-z]{3,9})\s*(?:to|till|until|-|–|and)\s*([A-Za-z]{3,9})", text, re.I):
+        a, b = _month_idx(m.group(1)), _month_idx(m.group(2))
+        if a is None or b is None:
+            continue
+        i = a
+        while True:
+            out.add(i)
+            if i == b:
+                break
+            i = (i + 1) % 12
+    return out
+
+
+def apply_closures(places: list[dict], notes: list[str], month: str | None) -> list[dict]:
+    """Mark places that a trusted note says are closed in the travel month. Returns the closed ones."""
+    mi = _month_idx(month or "")
+    if mi is None:
+        return []
+    closed = []
+    for p in places:
+        key = [w for w in re.findall(r"[a-z]{4,}", p["name"].lower()) if w not in {"lake", "falls", "temple", "valley", "peak", "point", "pass", "manali", "fort"}]
+        key = key[0] if key else p["name"].lower()
+        own = [p.get("timings") or "", p.get("description") or ""]
+        for n in notes + own:
+            own_text = any(n is o for o in own)
+            for sent in re.split(r"(?<=[.!?;])\s+", n):
+                low = sent.lower()
+                if not own_text:
+                    k = low.find(key)
+                    c = re.search(r"\b(closed|shut|inaccessible|not open)\b", low)
+                    if k < 0 or not c or not (0 <= c.start() - k <= 80):
+                        continue  # the place must be what is closed, mentioned shortly before "closed"
+                if mi in closed_months(sent):
+                    p["closed_season"] = sent[:200]
+                    closed.append(p)
+                    break
+            if p.get("closed_season"):
+                break
+    return closed
+
+
+MONSOON = {6, 7, 8, 9}
+SEA = re.compile(r"water ?sport|parasail|jet ?ski|banana ride|scuba|snorkel|dolphin|sea walk|island trip|boat (ride|trip)|speed ?boat|kayak|surf", re.I)
+RAFT = re.compile(r"rafting", re.I)
+SAFARI = re.compile(r"national park|tiger reserve|wildlife sanctuary|safari|jungle lodge", re.I)
+SNOW = re.compile(r"\bsnow|\bski|solang|gulmarg|auli|kufri|rohtang|sissu|sela", re.I)
+FALLS = re.compile(r"\bfalls?\b|waterfall|jog\b|abbey|irupu|chelavara|meenmutty|soochipara", re.I)
+
+
+def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, region: str) -> list[dict]:
+    """Rules everyone local knows but listings forget. Hard closures skip the place; soft ones add a note.
+
+    - Sea activities on India's coasts stop in the monsoon (west coast: govt ban ~1 Jun–30 Sep).
+    - Core zones of most national parks close for the monsoon (Kaziranga: May–Oct).
+    - Rishikesh-style rafting shuts Jul–Aug; Coorg's Barapole grade III–IV runs only in the monsoon.
+    - Snow points only have snow roughly Dec–Mar; waterfalls are thin Mar–May.
+    """
+    mi0 = _month_idx(month or "")
+    if mi0 is None:
+        return []
+    mi = mi0 + 1  # rules below use 1 = January
+    closed = []
+    name = (dest.get("name") or "").lower()
+    coast = region in ("beach_west", "beach_east", "island", "backwaters")
+    for p in places:
+        if p.get("closed_season"):
+            continue
+        txt = f"{p['name']} {' '.join(p.get('tags') or [])}"
+        p.pop("season_note", None)
+        if coast and SEA.search(p["name"]) and mi in MONSOON:
+            p["closed_season"] = "Sea activities (water sports, boat and island trips) are suspended in the monsoon, roughly June to September."
+        elif coast and re.search(r"beach", p["name"], re.I) and mi in MONSOON:
+            p["season_note"] = "Monsoon: rough sea, red flags and no water sports; enjoy the beach from the sand."
+        elif SAFARI.search(txt):
+            if "kaziranga" in (txt + name).lower() and mi in {5, 6, 7, 8, 9, 10}:
+                p["closed_season"] = "Kaziranga's safari zones close from May to October."
+            elif mi in {7, 8, 9} and (dest.get("lat") or 0) >= 20:
+                p["closed_season"] = "Core safari zones of most north/central Indian parks close for the monsoon (about July to September)."
+            elif mi in {6, 7, 8, 9}:
+                p["season_note"] = "Monsoon: some safari routes may be shut or muddy; confirm with the forest department."
+        elif RAFT.search(txt):
+            if ("rishikesh" in name or region == "spiritual_river") and mi in {7, 8}:
+                p["closed_season"] = "River rafting is suspended in July and August when the river is in spate."
+            elif region == "hill_south" and "barapole" in txt.lower() and mi not in MONSOON:
+                p["closed_season"] = "Barapole white-water rafting runs only in the monsoon (about June to September)."
+            elif mi in MONSOON:
+                p["season_note"] = "Monsoon flow: rafting may be stopped on heavy-rain days."
+        elif SNOW.search(txt) and region in ("hill_north", "himalaya_high") and mi not in {12, 1, 2, 3}:
+            p["season_note"] = "Don't expect snow this month (usually December to March)."
+        elif FALLS.search(txt) and mi in {3, 4, 5}:
+            p["season_note"] = "Summer: water flow is thin; the falls are best July to November."
+        elif FALLS.search(txt) and mi in MONSOON:
+            p["season_note"] = "Monsoon: at full flow. Stay behind barriers; bathing is often banned."
+        if p.get("closed_season"):
+            p["closed_rule"] = True
+            closed.append(p)
+    return closed
+
+
+def _similar(a: str, b: str) -> bool:
+    wa = set(re.findall(r"[a-z]{4,}", a.lower()))
+    wb = set(re.findall(r"[a-z]{4,}", b.lower()))
+    return bool(wa and wb) and len(wa & wb) >= 0.5 * min(len(wa), len(wb))
+
+
+def tags_for(name: str, desc: str = "") -> list[str]:
+    low = f"{name} {desc[:200]}".lower()
+    tags = [t for t, words in TAG_WORDS.items() if any(w in low for w in words)]
+    return tags or ["sightseeing"]
+
+
+class DestinationScout(Agent):
+    name = "scout"
+    title = "Destination Scout"
+    emoji = "🧭"
+    description = "Locates origin & destination, pulls attractions, descriptions, images and local knowledge."
+
+    async def run(self, ctx: TripContext, **kw) -> dict:
+        trip = ctx.trip
+        # origin & destination geocoding
+        if not trip.get("origin", {}).get("lat"):
+            o = await geocode_one(trip["origin_text"])
+            if not o:
+                raise ValueError(f"Could not locate origin '{trip['origin_text']}'")
+            trip["origin"] = o
+            ctx.log(self.name, f"Origin → {o['display_name'][:70]}")
+        if not trip.get("destination", {}).get("lat"):
+            d = await geocode_one(trip["destination_text"])
+            if not d:
+                raise ValueError(f"Could not locate destination '{trip['destination_text']}'")
+            trip["destination"] = d
+            ctx.log(self.name, f"Destination → {d['display_name'][:70]}")
+        o, d = trip["origin"], trip["destination"]
+        if not d.get("state"):
+            r = await reverse(d["lat"], d["lon"])
+            if r:
+                d["state"] = r.get("state")
+        if not o.get("state"):
+            r = await reverse(o["lat"], o["lon"])
+            if r:
+                o["state"] = r.get("state")
+                o["city"] = o.get("city") or r.get("city")
+        trip["crow_km"] = round(haversine_km(o["lat"], o["lon"], d["lat"], d["lon"]), 1)
+        dest_name = d["name"]
+
+        # attractions
+        lst = await places_tool.holidify_list(dest_name, d.get("state"))
+        ctx.log(self.name, f"Holidify: {len(lst)} attractions listed" if lst else "Holidify had no list; using Wikivoyage/LLM")
+        wv = await places_tool.wikivoyage_sections(dest_name)
+        trip["wikivoyage"] = wv
+        if not lst:
+            names: list[str] = []
+            see = wv.get("see", "") + " " + wv.get("do", "")
+            for m in re.finditer(r"\b([A-Z][a-zA-Z']+(?:\s+[A-Z][a-zA-Z']+){0,3}\s+(?:Falls|Lake|Dam|Peak|Fort|Temple|Palace|Beach|Caves?|Sanctuary|Hills?|Point|Park|Museum|Island|Garden|Viewpoint))\b", see):
+                if m.group(1) not in names:
+                    names.append(m.group(1))
+            if len(names) < 6:
+                j = await self.ask(
+                    "You are an Indian travel expert.",
+                    f"List the 14 best tourist attractions in {dest_name}, {d.get('state','India')} as JSON {{\"places\":[{{\"name\":...,\"why\":...,\"hours\":2}}]}}",
+                    tier="fast",
+                )
+                for p in (j or {}).get("places", []):
+                    if p.get("name") and p["name"] not in names:
+                        names.append(p["name"])
+            lst = [{"name": n, "url": None, "position": i + 1} for i, n in enumerate(names[:16])]
+        enriched = await places_tool.enrich_places(dest_name, d["lat"], d["lon"], lst, limit=18)
+        for p in enriched:
+            p["tags"] = tags_for(p["name"], p.get("description", ""))
+            p["hours_src"] = "holidify" if p.get("hours") else "default"
+            p.setdefault("hours", 2.0)
+        enriched = [p for p in enriched if p.get("lat")] + [p for p in enriched if not p.get("lat")]
+        trip["places"] = enriched
+        ctx.log(self.name, f"{sum(1 for p in enriched if p.get('rating'))} places have ratings, {sum(1 for p in enriched if p.get('lat'))} geolocated")
+
+        # hero image + summary
+        wiki = await places_tool.wikipedia_summary(dest_name)
+        if not wiki.get("extract") and d.get("state"):
+            wiki = await places_tool.wiki_search_summary(f"{dest_name} {d['state']} town")
+        if not wiki.get("extract") and d.get("district"):
+            wiki = await places_tool.wikipedia_summary(d["district"])
+        trip["destination"]["summary"] = wiki.get("extract") or (wv.get("understand", "")[:600])
+        hero = wiki.get("image") or next((p.get("image") for p in enriched if p.get("image")), None)
+        trip["destination"]["image"] = hero
+        trip["destination"]["images"] = [p["image"] for p in enriched if p.get("image")][:8]
+        ctx.save()
+        return {"places": len(enriched)}
+
+
+class ReviewAnalyst(Agent):
+    name = "reviews"
+    title = "Review Analyst"
+    emoji = "⭐"
+    description = "Reads what travellers wrote, scores every place, extracts tips and warnings."
+
+    async def run(self, ctx: TripContext, **kw) -> dict:
+        trip = ctx.trip
+        d = trip["destination"]
+        o = trip["origin"]
+        dest = d["name"]
+        ocity = o.get("city") or o["name"]
+        queries = [
+            f"{dest} trip review tips things to know",
+            f"{dest} mistakes to avoid travel blog",
+            f"{ocity} to {dest} road trip night travel forest road timing",
+            f"{dest} {trip.get('travel_month','')} weather crowd best time",
+            f"{dest} scooter bike rent per day cost local transport",
+            f"{dest} budget trip cost per person stay food",
+        ]
+        corpus = await reviews_tool.gather(queries, pages=6, per_query=6)
+        trip["sources"] = [{"url": c["url"], "title": c["title"], "host": c.get("host")} for c in corpus][:30]
+        texts = [c.get("text") or c.get("snippet") or "" for c in corpus]
+        ctx.log(self.name, f"Read {sum(1 for t in texts if len(t) > 400)} pages + {len(corpus)} snippets")
+
+        # reliable first-party sources first: Holidify "Must Know Before You Travel", Wikivoyage safety/transport sections
+        must = await places_tool.holidify_must_know(places_tool.holidify_base(trip.get("places", []), dest))
+        for m in must:
+            low = (m["title"] + " " + m["text"]).lower()
+            cat = ("warning" if re.search(r"not allowed|\bban\b|closed|permit|restricted|prohibited|no entry", low)
+                   else "safety" if re.search(r"leech|health|safety|landslide|altitude|fog|wild", low)
+                   else "money" if re.search(r"cash|atm|price|cost|fee|bargain", low)
+                   else "timing" if re.search(r"season|best time|monsoon|winter|summer|book|pre-book", low)
+                   else "local")
+            memory.add_tip(dest, (m["title"] + ": " if m["title"] else "") + m["text"], category=cat, source="holidify", score=3.0)
+        trip["must_know"] = must
+        closed = apply_closures(trip.get("places", []), [m["text"] for m in must], trip.get("travel_month"))
+        from ..tools.season import region_key
+
+        closed += apply_activity_seasons(trip.get("places", []), trip["destination"], trip.get("travel_month"),
+                                         region_key(trip["destination"], (trip.get("weather") or {}).get("elevation")))
+        for p in closed:
+            memory.add_tip(dest, f"{p['name']} is closed in {trip.get('travel_month')}: {p['closed_season']}", category="warning", source="holidify", score=4.0)
+        if closed:
+            ctx.log(self.name, "Closed this season: " + ", ".join(p["name"] for p in closed), "warn")
+        wv = trip.get("wikivoyage") or {}
+        texts += [wv.get(k, "") for k in ("stay safe", "get in", "get around", "respect")]
+        mined = reviews_tool.mine_tips(texts, dest)
+        for t in mined:
+            memory.add_tip(dest, t["text"], category=t["category"], source="web", score=0.5)
+        ctx.log(self.name, f"{len(must)} must-know notes from Holidify, {len(mined)} tips mined from pages")
+        learned = [t for t in memory.tips_for(dest, limit=60) if not reviews_tool.is_junk(t["text"])]
+
+        # per-place heuristic score first (always available)
+        places = trip["places"]
+        maxv = max([p.get("votes") or 0 for p in places] + [1])
+        for p in places:
+            r = p.get("rating")
+            if r:
+                pop = math.log1p(p.get("votes") or 0) / math.log1p(maxv)
+                score = (r / 5) * 7.5 + pop * 2.5
+            else:
+                score = max(4.0, 8.0 - 0.25 * (p.get("position") or 10))
+            p["score"] = round(score, 1)
+            p["why"] = p.get("description", "")[:160]
+
+        # LLM pass: refine scores, tags, tips, warnings using the corpus
+        snippets = "\n".join(f"- {t[:350]}" for t in texts if t)[:9000]
+        plist = "\n".join(
+            f"{i+1}. {p['name']} (holidify {p.get('rating','?')}/5 from {p.get('votes','?')} votes; {p.get('km_from_center','?')} km from centre; timings {p.get('timings','?')}; fee {p.get('entry_fee','?')})"
+            for i, p in enumerate(places)
+        )
+        j = await self.ask(
+            "You are a meticulous Indian travel analyst. You rate places using traveller feedback and give practical, specific advice. Be concrete (times, prices, road names).",
+            f"Destination: {dest}, {d.get('state','')}. Traveller from {ocity}. Month: {trip.get('travel_month','unknown')}.\n"
+            f"PLACES:\n{plist}\n\nTRAVELLER NOTES (web excerpts):\n{snippets}\n\n"
+            "Return JSON: {\"places\":[{\"name\":str,\"score\":1-10,\"why\":str<=140 chars,\"best_time\":str,\"hours\":number,\"tags\":[...],\"skip_if\":str}],"
+            "\"suggested_days\":int,\"days_reason\":str,\"tips\":[{\"category\":\"warning|safety|timing|money|food|local|general\",\"text\":str}],"
+            "\"warnings\":[str], \"vibe\":str<=120 chars}. Include at most 12 tips and 6 warnings, only ones supported by the notes or well-known facts.",
+            max_tokens=2200,
+        )
+        if j and isinstance(j.get("places"), list):
+            byname = {re.sub(r"[^a-z]", "", p["name"].lower()): p for p in places}
+            for lp in j["places"]:
+                if not isinstance(lp, dict):
+                    continue
+                k = re.sub(r"[^a-z]", "", str(lp.get("name", "")).lower())
+                p = byname.get(k) or next((v for kk, v in byname.items() if k and (k in kk or kk in k)), None)
+                if not p:
+                    continue
+                try:
+                    s = float(lp.get("score"))
+                    p["score"] = round(0.6 * s + 0.4 * p["score"], 1)
+                except Exception:  # noqa: BLE001
+                    pass
+                for key in ("why", "best_time", "skip_if"):
+                    if lp.get(key):
+                        p[key] = str(lp[key])[:160]
+                if lp.get("hours") and p.get("hours_src") != "holidify":
+                    try:
+                        p["hours"] = float(lp["hours"])
+                        p["hours_src"] = "ai"
+                    except Exception:  # noqa: BLE001
+                        pass
+                if lp.get("tags"):
+                    p["tags"] = list(dict.fromkeys([*p.get("tags", []), *[str(t).lower() for t in lp["tags"]]]))[:5]
+            for t in j.get("tips", []) if isinstance(j.get("tips"), list) else []:
+                if isinstance(t, str):
+                    t = {"text": t, "category": "general"}
+                if isinstance(t, dict) and t.get("text"):
+                    memory.add_tip(dest, t["text"], category=t.get("category", "general"), source="llm", score=1.0)
+            pinned = [t["text"] for t in memory.tips_for(dest, limit=60) if t.get("source") == "holidify" and t["category"] in ("warning", "safety")][:3]
+            ai_w = [str(w) for w in j.get("warnings", []) if not any(_similar(str(w), p_) for p_ in pinned)]
+            trip["warnings"] = (pinned + ai_w)[:8]
+            trip["vibe"] = j.get("vibe")
+            trip["llm_days"] = {"days": j.get("suggested_days"), "reason": j.get("days_reason")}
+            ctx.log(self.name, f"LLM refined {len(j['places'])} places, {len(j.get('tips', []))} tips")
+        else:
+            ranked = sorted(memory.tips_for(dest, limit=60), key=lambda t: -t["score"])
+            trip["warnings"] = [t["text"] for t in ranked if t["category"] in ("warning", "safety") and not reviews_tool.is_junk(t["text"])][:6]
+            ctx.log(self.name, "Heuristic scoring (no LLM): ratings × popularity")
+        for p in places:  # multi-day treks are experiences of their own, not stops in a day plan
+            tr = (p.get("time_required") or "").lower()
+            if ("trek" in p["name"].lower() or "trek" in (p.get("tags") or [])) and re.search(r"\d\s*(?:-|to)?\s*\d*\s*days?|multi[- ]day|overnight", tr + " " + (p.get("description") or "")[:300].lower()):
+                p["multi_day"] = True
+        for p in places:  # a visit is 30 min to 4.5 h; only long treks get up to 6 h
+            cap = 6.0 if "trek" in (p.get("tags") or []) else (3.0 if p.get("hours_src") == "ai" else 4.5)  # AI guesses run long
+            try:
+                p["hours"] = round(min(max(float(p.get("hours") or 2.0), 0.5), cap), 2)
+            except Exception:  # noqa: BLE001
+                p["hours"] = 2.0
+        places.sort(key=lambda p: -(p.get("score") or 0))
+        trip["places"] = places
+        trip["tips"] = [t for t in memory.tips_for(dest, limit=60) if not reviews_tool.is_junk(t["text"])][:40]
+        ctx.save()
+        return {"tips": len(trip["tips"])}
+
+
+class DaysAdvisor(Agent):
+    name = "days"
+    title = "Days Advisor"
+    emoji = "📅"
+    description = "Works out how many days the place deserves, with options."
+
+    async def run(self, ctx: TripContext, **kw) -> dict:
+        trip = ctx.trip
+        places = sorted([p for p in trip["places"] if (p.get("score") or 0) >= 5.5 and not p.get("closed_season")], key=lambda p: -(p.get("score") or 0))
+        # the better half of what's worth seeing defines a "complete" trip; the rest is optional
+        top = places[: max(3, math.ceil(len(places) / 2))]
+        total = sum(float(p.get("hours") or 2) + 0.6 for p in top)  # +0.6 h road time per stop
+        core = max(2, min(6, round(total / 8.5)))
+        km = trip.get("crow_km", 0)
+        if km > 700:
+            core += 1  # a long journey deserves an extra day there
+        llm_days = (trip.get("llm_days") or {}).get("days")
+        wv_hint = None
+        m = re.search(r"(\d)\s*[-–to]+\s*(\d)\s*day", (trip.get("wikivoyage") or {}).get("see", "") + (trip.get("wikivoyage") or {}).get("understand", ""), re.I)
+        if m:
+            wv_hint = (int(m.group(1)) + int(m.group(2))) / 2
+        votes = [core] + ([int(llm_days)] if llm_days else []) + ([round(wv_hint)] if wv_hint else [])
+        # learn from what travellers actually chose for this destination, not from our own past suggestions
+        prior = memory.prior("days", f"chosen:{trip['destination']['name']}")
+        if prior and prior["n"] >= 2:
+            votes.append(round(prior["value"]))
+        suggested = int(round(sum(votes) / len(votes)))
+        suggested = max(2, min(7, suggested))
+        total_hours = total
+        far = trip.get("crow_km", 0) > 350
+        options = []
+        for n in range(max(1, suggested - 1), suggested + 3):
+            cover = min(len(places), max(1, int(n * 3.3 - (0.8 if n > 1 else 0))))
+            options.append(
+                {
+                    "days": n,
+                    "label": "Quick taste" if n < suggested else "Recommended" if n == suggested else "Relaxed" if n == suggested + 1 else "Deep dive",
+                    "covers": cover,
+                    "pace": "fast" if n < suggested else "balanced" if n == suggested else "relaxed",
+                }
+            )
+        trip["days_advice"] = {
+            "suggested": suggested,
+            "min": max(1, suggested - 1),
+            "max": suggested + 2,
+            "reason": ((trip.get("llm_days") or {}).get("reason") if str((trip.get("llm_days") or {}).get("days")) == str(suggested) else None)
+            or f"The {len(top)} best of {len(places)} worthwhile places need about {total_hours:.0f} hours including road time; {'the long journey favours an extra night' if far else 'it is close enough for a short trip'}.",
+            "options": options,
+            "signals": {"heuristic": core, "llm": llm_days, "wikivoyage": wv_hint, "learned": prior["value"] if prior else None},
+        }
+        ctx.save()
+        return trip["days_advice"]

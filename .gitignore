@@ -1,0 +1,14 @@
+.env
+*.env
+!.env.example
+backend/.venv/
+backend/runtime/
+backend/static/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.pyc
+tools/
+.claude/
+*.tmp
+backend/runtime/

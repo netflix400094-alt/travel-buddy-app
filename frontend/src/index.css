@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+  --color-ink: #0a0e13;
+  --color-ink-2: #0f151d;
+  --color-panel: #141c27;
+  --color-panel-2: #1a2432;
+  --color-line: #233043;
+  --color-mist: #9fb0c3;
+  --color-fog: #d6dee8;
+  --color-sun: #ff8a3d;
+  --color-ember: #ff5c7a;
+  --color-teal: #2dd4bf;
+  --color-gold: #f5c76a;
+  --color-leaf: #7ed49a;
+  --radius-xl2: 1.4rem;
+}
+
+:root { color-scheme: dark; }
+html { scroll-behavior: smooth; }
+body {
+  @apply bg-ink text-fog font-sans antialiased;
+  background-image:
+    radial-gradient(1200px 600px at 10% -10%, rgba(255, 138, 61, 0.14), transparent 60%),
+    radial-gradient(900px 500px at 100% 0%, rgba(45, 212, 191, 0.12), transparent 55%),
+    radial-gradient(800px 800px at 50% 120%, rgba(255, 92, 122, 0.08), transparent 60%);
+  background-attachment: fixed;
+  min-height: 100vh;
+}
+h1, h2, h3, .display { font-family: var(--font-display); }
+::selection { background: rgba(255, 138, 61, 0.35); }
+
+.glass { background: linear-gradient(180deg, rgba(255,255,255,0.055), rgba(255,255,255,0.025)); border: 1px solid rgba(255,255,255,0.08); backdrop-filter: blur(14px); box-shadow: 0 10px 40px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.05); }
+.glass-strong { background: linear-gradient(180deg, rgba(20,28,39,0.92), rgba(15,21,29,0.92)); border: 1px solid rgba(255,255,255,0.09); backdrop-filter: blur(18px); }
+.grad-text { background: linear-gradient(92deg, #ffb27a 0%, #ff8a3d 35%, #f5c76a 70%, #2dd4bf 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.ring-glow { box-shadow: 0 0 0 1px rgba(255,138,61,0.5), 0 0 30px rgba(255,138,61,0.25); }
+.card-hover { transition: transform .25s ease, box-shadow .25s ease, border-color .25s ease; }
+.card-hover:hover { transform: translateY(-3px); border-color: rgba(255,138,61,0.45); box-shadow: 0 18px 50px rgba(0,0,0,0.45); }
+.noise::after { content: ""; position: absolute; inset: 0; pointer-events: none; opacity: .06; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E"); }
+.scrollbar-thin::-webkit-scrollbar { height: 6px; width: 6px; }
+.scrollbar-thin::-webkit-scrollbar-thumb { background: #2a3850; border-radius: 6px; }
+input[type=range] { accent-color: #ff8a3d; }
+.timeline::before { content: ""; position: absolute; left: 1.15rem; top: 0; bottom: 0; width: 2px; background: linear-gradient(180deg, rgba(255,138,61,.6), rgba(45,212,191,.35)); }
+@keyframes shimmer { 0% { background-position: -400px 0 } 100% { background-position: 400px 0 } }
+.skeleton { background: linear-gradient(90deg, #141c27 0px, #1d2836 40px, #141c27 80px); background-size: 800px; animation: shimmer 1.6s infinite linear; }
+@keyframes pulse-dot { 0%, 100% { transform: scale(1); opacity: 1 } 50% { transform: scale(1.6); opacity: .5 } }
+.pulse-dot { animation: pulse-dot 1.2s infinite ease-in-out; }
+@media print { body { background: white; color: black; } .no-print { display: none !important; } .glass, .glass-strong { background: white; border-color: #ddd; box-shadow: none; backdrop-filter: none; } }
+
+/* Leaflet in the dark theme */
+.leaflet-container { font-family: var(--font-sans); }
+.leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #141c27; color: #d6dee8; border: 1px solid rgba(255,255,255,.1); box-shadow: 0 10px 30px rgba(0,0,0,.5); }
+.leaflet-popup-content { margin: 10px 12px; font-size: 13px; line-height: 1.35; }
+.leaflet-container a.leaflet-popup-close-button { color: #9fb0c3; }
+.leaflet-control-attribution { background: rgba(10,14,19,.7) !important; color: #6b7c90 !important; }
+.leaflet-control-attribution a { color: #9fb0c3 !important; }
+.leaflet-bar a { background: #141c27 !important; color: #d6dee8 !important; border-color: #233043 !important; }
+.tb-dark-tiles { filter: invert(1) hue-rotate(180deg) brightness(.9) contrast(.85) saturate(.6); }

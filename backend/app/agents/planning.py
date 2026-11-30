@@ -1,0 +1,610 @@
+"""Planning agents: itinerary architect and budget allocator."""
+from __future__ import annotations
+
+import math
+import re
+from datetime import date, datetime, timedelta
+
+from .. import memory
+from ..tools import fares as fares_tool
+from ..tools import pricing as pricing_tool
+from ..tools import weather as weather_tool
+from ..tools.geo import bearing_deg, haversine_km
+from .base import Agent, TripContext, inr, travel_style
+
+
+def _fmt(h: float) -> str:
+    h = h % 24
+    hh = int(h)
+    mm = int(round((h - hh) * 60))
+    if mm == 60:
+        hh, mm = hh + 1, 0
+    ampm = "AM" if hh < 12 else "PM"
+    h12 = hh % 12 or 12
+    return f"{h12}:{mm:02d} {ampm}"
+
+
+def _to_h(hh: str, mm: str | None, ap: str | None) -> float:
+    h = int(hh) % 24
+    if ap:
+        h = h % 12 + (12 if ap == "pm" else 0)
+    return h + (int(mm) if mm else 0) / 60
+
+
+def _windows(timings: str | None) -> list[tuple[float, float]]:
+    """'7:00 AM - 10:00 AM, 3:00 PM - 5:00 PM' -> [(7, 10), (15, 17)]. 'Day time' -> [(7, 17.5)]. [] = unknown."""
+    if not timings:
+        return []
+    t = timings.lower().replace("noon", "12:00 pm").replace("midnight", "11:59 pm")
+    out = []
+    for m in re.finditer(r"(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?\s*(?:-|–|to|and|till|until)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)?", t):
+        ap1, ap2 = m.group(3), m.group(6)
+        if not ap1 and not ap2 and not (m.group(2) or m.group(5)):
+            continue  # "2-3 hours" etc.
+        o = _to_h(m.group(1), m.group(2), ap1 or (ap2 if ap2 == "am" else None))
+        c = _to_h(m.group(4), m.group(5), ap2)
+        if not ap2 and c < o:
+            c += 12
+        if 0 <= o < c <= 24:
+            out.append((o, c))
+    if not out and re.search(r"day ?time|sunrise|all day|open all", t):
+        out = [(7.0, 17.5)]
+    if re.search(r"24 ?hours|open 24", t):
+        out = [(0.0, 24.0)]
+    return out
+
+
+def _open_close(timings: str | None) -> tuple[float | None, float | None]:
+    w = _windows(timings)
+    return (w[0][0], w[-1][1]) if w else (None, None)
+
+
+def _fit_window(arrive: float, hours: float, windows: list[tuple[float, float]]) -> float | None:
+    """Earliest start >= arrive inside an opening window that still leaves useful time. None = cannot visit."""
+    if not windows:
+        return arrive
+    for o, c in windows:
+        start = max(arrive, o)
+        if start <= c - min(1.0, hours * 0.5):
+            return start
+    return None
+
+
+def _evening_ok(p: dict) -> bool:
+    tags = set(p.get("tags") or [])
+    if tags & {"trek", "waterfall", "wildlife", "viewpoint"} and not tags & {"water", "market"}:
+        return False
+    if not tags & {"water", "market", "culture", "sightseeing"}:
+        return False
+    w = p.get("_win") or []
+    return not w or any(c >= 19.5 for _, c in w)
+
+
+def _day_title(items: list[dict]) -> str:
+    tags = [t for it in items for t in it.get("tags", [])]
+    names = {"waterfall": "Waterfalls", "viewpoint": "Viewpoints", "trek": "Treks", "wildlife": "Wild side", "water": "Lakes & water",
+             "culture": "Heritage", "nature": "Green escapes", "market": "Local life", "experience": "Experiences", "sightseeing": "Highlights"}
+    top = []
+    for t in tags:
+        if names.get(t) and names[t] not in top:
+            top.append(names[t])
+        if len(top) == 2:
+            break
+    return " & ".join(top) if top else "Exploring"
+
+
+class ItineraryArchitect(Agent):
+    name = "itinerary"
+    title = "Itinerary Architect"
+    emoji = "🗺️"
+    description = "Clusters places by geography, sequences each day, times it with daylight and meals."
+
+    async def run(self, ctx: TripContext, **kw) -> dict:
+        trip = ctx.trip
+        days = int(trip["days"])
+        start = date.fromisoformat(trip["start_date"])
+        d = trip["destination"]
+        base = (d["lat"], d["lon"])
+        hill = any(k in (d.get("display_name", "") + d.get("summary", "")).lower() for k in ("hill", "ghat", "wayanad", "coorg", "ooty", "munnar", "himachal", "uttarakhand", "sikkim", "darjeeling", "kodai"))
+        speed = 32 if hill else 42
+
+        # weather for the window (also used by style/packing)
+        wx = await weather_tool.forecast(d["lat"], d["lon"], start, days)
+        trip["weather"] = wx
+        sunrise = 6.3
+        sunset = 18.2
+        if wx.get("sunrise"):
+            hh, mm = wx["sunrise"].split(":")
+            sunrise = int(hh) + int(mm) / 60
+        if wx.get("sunset"):
+            hh, mm = wx["sunset"].split(":")
+            sunset = int(hh) + int(mm) / 60
+
+        win = trip.get("itinerary_window") or {}
+        arr_win = win.get("arrive_h")
+        leave_win = win.get("leave_h")
+
+        pool = [p for p in trip["places"] if not p.get("closed_season") and not p.get("multi_day") and (p.get("score") or 0) >= 5.0]
+        multi_day = [p for p in trip["places"] if p.get("multi_day")]
+        big = re.compile(r"valley|lake|\btso\b|pass\b|\bla$|national park|sanctuary|trek|island|reserve|glacier|range|peak", re.I)
+        compact = []
+        for p in pool:
+            if not p.get("lat"):
+                # location lookup failed: a temple/palace/museum/market in town is a short ride; a lake or valley could be 200 km away
+                if big.search(p["name"]) or not set(p.get("tags") or []) & {"culture", "market", "sightseeing", "experience"}:
+                    continue
+                p["lat"], p["lon"], p["approx_location"] = base[0], base[1], True
+            compact.append(p)
+        pool = compact
+        elevation = (wx or {}).get("elevation") or 0
+        acclimatise = elevation >= 2800 and days >= 3
+        pool.sort(key=lambda p: -(p.get("score") or 0))
+        for p in pool:
+            p["_bearing"] = bearing_deg(base[0], base[1], p["lat"], p["lon"])
+            p["_hours"] = float(p.get("hours") or 2.0)
+            p["_r"] = haversine_km(base[0], base[1], p["lat"], p["lon"])
+            p["_win"] = _windows(p.get("timings"))
+        n_target = min(len(pool), int(round(days * 3.6)) + 1)
+        chosen = pool[:n_target]
+        leftover = pool[n_target:]
+
+        # angular sweep around the base, then split into `days` contiguous groups balanced by load
+        chosen.sort(key=lambda p: p["_bearing"])
+        if len(chosen) > 1:
+            gaps = [((chosen[(i + 1) % len(chosen)]["_bearing"] - chosen[i]["_bearing"]) % 360, i) for i in range(len(chosen))]
+            _, cut = max(gaps)
+            chosen = chosen[cut + 1 :] + chosen[: cut + 1]
+        total_load = sum(p["_hours"] + p["_r"] * 2 / speed for p in chosen) or 1
+        groups: list[list[dict]] = [[] for _ in range(days)]
+        gi = 0
+        acc = 0.0
+        per = total_load / days
+        for p in chosen:
+            load = p["_hours"] + p["_r"] * 2 / speed
+            if acc + load > per * 1.15 and gi < days - 1 and groups[gi]:
+                gi += 1
+                acc = 0.0
+            groups[gi].append(p)
+            acc += load
+
+        def nn_order(items: list[dict]) -> list[dict]:
+            if not items:
+                return []
+            rem = items[:]
+            cur = base
+            out = []
+            # morning-only places, early-closing places and long treks go first
+            def early_key(p):
+                w = p["_win"]
+                closes = w[0][1] if w else 24
+                return closes if (closes <= 14.5 or ("trek" in p.get("tags", []) and p["_hours"] >= 3)) and len(w) <= 1 else None
+            early = [p for p in rem if early_key(p) is not None]
+            if early:
+                first = min(early, key=lambda p: (early_key(p), -p["_hours"]))
+                rem.remove(first)
+                out.append(first)
+                cur = (first["lat"], first["lon"])
+            while rem:
+                nxt = min(rem, key=lambda p: haversine_km(cur[0], cur[1], p["lat"], p["lon"]))
+                rem.remove(nxt)
+                out.append(nxt)
+                cur = (nxt["lat"], nxt["lon"])
+            return out
+
+        normal_start = max(sunrise + 2.0, 8.5)
+
+        def day_bounds(di: int) -> tuple[float, float]:
+            is_first, is_last = di == 0, di == days - 1
+            t0 = normal_start + (1.0 if is_first and arr_win is None else 0.0)
+            if is_first and arr_win is not None:
+                t0 = max(normal_start - 0.5, arr_win + 1.5)
+            if is_first and acclimatise:
+                t0 = 23.0  # high altitude: day 1 is for rest; nothing gets scheduled
+            end = sunset + 0.75
+            if is_last:
+                if leave_win is not None:
+                    end = min(end, leave_win - 0.75)
+                elif days > 1:
+                    end = 14.0
+            return t0, end
+
+        def simulate(items: list[dict], di: int) -> dict:
+            t, end_limit = day_bounds(di)
+            cur = base
+            plan: list[dict] = []
+            km = 0.0
+            lunch_done = False
+            dropped: list[dict] = []
+            done: list[dict] = []
+            queue = list(items)
+            deferred: list[dict] = []
+            while queue or deferred:
+                late_pass = not queue
+                if late_pass:
+                    # second chance for places that needed a long wait (afternoon-only windows etc.)
+                    deferred.sort(key=lambda p: min([o for o, c in p["_win"] if o >= t - 0.01] or [99]))
+                    queue, deferred = deferred, []
+                p = queue.pop(0)
+                dist = haversine_km(cur[0], cur[1], p["lat"], p["lon"]) * 1.3
+                if p.get("approx_location"):
+                    dist = max(dist, 8.0)
+                tmin = dist / speed * 60 + 8
+                arrive = t + tmin / 60
+                start_at = _fit_window(arrive, p["_hours"], p["_win"])
+                if start_at is None:
+                    dropped.append(p)
+                    continue
+                if start_at - arrive > 1.0 and not late_pass:
+                    deferred.append(p)  # don't idle for hours; try it after the others
+                    continue
+                # lunch when the day crosses ~1 PM: between the previous stop and this one
+                lunch_item = None
+                t_before = t
+                if not lunch_done and t <= 14.5 and (start_at >= 13.0 or start_at + p["_hours"] >= 14.5):
+                    lunch_at = max(t, 12.5) if t <= 14.0 else t
+                    lunch_item = {"kind": "meal", "time": _fmt(lunch_at), "title": "Lunch", "detail": "Keep it light if a trek follows; local meals ₹120–250 pp", "hours": 0.75, "_h": lunch_at}
+                    t = max(t, lunch_at + 0.75)
+                    arrive = t + tmin / 60
+                    start_at = _fit_window(arrive, p["_hours"], p["_win"])
+                    if start_at is None:
+                        t = t_before
+                        dropped.append(p)
+                        continue
+                stay_h = p["_hours"]
+                if p["_win"]:
+                    close = next((c for o, c in p["_win"] if o <= start_at <= c), None)
+                    if close is not None:
+                        stay_h = min(stay_h, max(0.75, close - start_at))
+                limit_p = end_limit
+                if di != days - 1 and _evening_ok(p):
+                    limit_p = max(end_limit, 20.5)  # beaches, promenades, markets, temples are lovely after dark
+                leave = start_at + stay_h
+                if leave > limit_p + 0.25:
+                    shortest = max(0.75, p["_hours"] * 0.6)  # a shorter visit beats skipping the place
+                    if start_at + shortest <= limit_p + 0.25:
+                        stay_h = limit_p + 0.25 - start_at
+                        leave = start_at + stay_h
+                back_h = haversine_km(p["lat"], p["lon"], base[0], base[1]) * 1.3 / speed
+                if leave > limit_p + 0.25 or leave + back_h > max(limit_p, sunset) + 1.25:
+                    t = t_before
+                    dropped.append(p)
+                    continue
+                if lunch_item:
+                    plan.append(lunch_item)
+                    lunch_done = True
+                plan.append(
+                    {
+                        "kind": "place",
+                        "time": _fmt(start_at),
+                        "end": _fmt(leave),
+                        "_h": start_at,
+                        "title": p["name"],
+                        "hours": round(stay_h, 2),
+                        "travel_min": int(tmin),
+                        "km": round(dist, 1),
+                        "tags": p.get("tags", []),
+                        "score": p.get("score"),
+                        "why": p.get("why") or p.get("description", "")[:150],
+                        "timings": p.get("timings"),
+                        "entry_fee": p.get("entry_fee"),
+                        "entry_fee_inr": p.get("entry_fee_inr"),
+                        "best_time": p.get("best_time"),
+                        "season_note": p.get("season_note"),
+                        "image": p.get("image"),
+                        "lat": p["lat"],
+                        "lon": p["lon"],
+                        "url": p.get("url"),
+                        "golden_hour": leave >= sunset - 1.5 and any(tg in p.get("tags", []) for tg in ("viewpoint", "water")),
+                    }
+                )
+                done.append(p)
+                km += dist
+                t = leave
+                cur = (p["lat"], p["lon"])
+            back = haversine_km(cur[0], cur[1], base[0], base[1]) * 1.3
+            km += back
+            t += back / speed
+            return {"plan": plan, "km": km, "t": t, "dropped": dropped, "done": done, "lunch": lunch_done}
+
+        results = [simulate(nn_order(groups[di]), di) for di in range(days)]
+
+        # repair: move dropped / unchosen good places into any day that can still take them
+        def centroid_dist(di: int, p: dict) -> float:
+            g = results[di]["done"]
+            if not g:
+                return p["_r"]
+            la = sum(x["lat"] for x in g) / len(g)
+            lo = sum(x["lon"] for x in g) / len(g)
+            return haversine_km(la, lo, p["lat"], p["lon"])
+
+        pending = [p for r in results for p in r["dropped"]] + [p for p in leftover if (p.get("score") or 0) >= 6.5]
+        pending.sort(key=lambda p: -(p.get("score") or 0))
+        optional: list[dict] = []
+        def best_insert(di: int, cur_items: list[dict], p: dict) -> dict | None:
+            """Try the nearest-neighbour order and every insertion position; keep the shortest plan that drops nothing."""
+            orders = [nn_order(cur_items + [p])]
+            for pos in range(len(cur_items) + 1):
+                orders.append(cur_items[:pos] + [p] + cur_items[pos:])
+            best = None
+            for order in orders:
+                r = simulate(order, di)
+                if not r["dropped"] and (best is None or r["km"] < best["km"]):
+                    best = r
+            return best
+
+        for p in pending:
+            placed = False
+            for di in sorted(range(days), key=lambda d_: centroid_dist(d_, p)):
+                r = best_insert(di, results[di]["done"], p)
+                if r is not None:
+                    results[di] = r
+                    placed = True
+                    break
+            if not placed and (p.get("score") or 0) >= 7.5:
+                # swap out a clearly weaker place if that makes room
+                for di in sorted(range(days), key=lambda d_: centroid_dist(d_, p)):
+                    weak = [x for x in results[di]["done"] if (x.get("score") or 0) <= (p.get("score") or 0) - 0.3]
+                    if not weak:
+                        continue
+                    w = min(weak, key=lambda x: x.get("score") or 0)
+                    r = best_insert(di, [x for x in results[di]["done"] if x is not w], p)
+                    if r is not None:
+                        results[di] = r
+                        optional.append(w)
+                        placed = True
+                        break
+            if not placed:
+                optional.append(p)
+        scheduled = {id(x) for r in results for x in r["done"]}
+        seen_ids: set[int] = set()
+        opt2 = []
+        for p in optional:
+            if id(p) not in scheduled and id(p) not in seen_ids:
+                seen_ids.add(id(p))
+                opt2.append(p)
+        optional = opt2
+        leftover = [p for p in leftover if id(p) not in scheduled and id(p) not in seen_ids]
+
+        itinerary_days = []
+        total_km = 0.0
+        for di in range(days):
+            r = results[di]
+            day_date = start + timedelta(days=di)
+            is_first, is_last = di == 0, di == days - 1
+            t0, end_limit = day_bounds(di)
+            plan = r["plan"]
+            wxd = next((w for w in wx.get("days", []) if w["date"] == day_date.isoformat()), None)
+            if t0 - 1.0 <= 10.5:
+                plan.insert(0, {"kind": "meal", "time": _fmt(t0 - 1.0), "_h": t0 - 1.0, "title": "Breakfast", "detail": "Local breakfast near your stay (₹80–150 pp)", "hours": 0.75})
+            t = r["t"]
+            if not r["lunch"] and t >= 12.5 and t0 <= 13.5:
+                lt = min(max(t, 13.0), 15.0)
+                plan.append({"kind": "meal", "time": _fmt(lt), "_h": lt, "title": "Lunch", "detail": "Near your last stop or back at base", "hours": 0.75})
+                t = max(t, lt + 0.75)
+            if not is_last:
+                plan.append({"kind": "meal", "time": _fmt(max(t + 0.5, 19.5)), "_h": max(t + 0.5, 19.5), "title": "Dinner", "detail": "Try the local speciality tonight (see Food)", "hours": 1.0})
+            else:
+                out_h = leave_win if leave_win is not None else max(t, 14.0)
+                if out_h >= 15.5:
+                    plan.append({"kind": "note", "time": _fmt(11.0), "_h": 11.0, "title": "Check out", "detail": "Most stays hold luggage until evening; ask at check-in.", "hours": 0})
+                    plan.append({"kind": "note", "time": _fmt(out_h), "_h": out_h, "title": "Leave for the return journey", "detail": "Pick up your bags and head out; see Transport for the exact connection."})
+                else:
+                    plan.append({"kind": "note", "time": _fmt(out_h), "_h": out_h, "title": "Check out & head back", "detail": "Leave buffer for the return journey; see Transport for timings."})
+            if is_first:
+                a_h = arr_win if arr_win is not None else max(sunrise, min(t0, normal_start + 1.0) - 2.5)
+                plan.insert(0, {"kind": "note", "time": _fmt(a_h), "_h": a_h - 0.01, "title": "Arrive & check in", "detail": "Freshen up, pick up the rental, then head out."})
+                if acclimatise:
+                    plan.append({"kind": "note", "time": _fmt(a_h + 1.0), "_h": a_h + 1.0, "title": "Acclimatise: rest today",
+                                 "detail": f"You are at about {int(elevation)} m. Rest, drink plenty of water, no alcohol, and only a short gentle walk. Altitude sickness is the biggest risk here."})
+            plan.sort(key=lambda x: x.get("_h", 0))
+            for x in plan:
+                x.pop("_h", None)
+            total_km += r["km"]
+            itinerary_days.append(
+                {
+                    "day": di + 1,
+                    "date": day_date.isoformat(),
+                    "weekday": day_date.strftime("%A"),
+                    "title": _day_title(r["done"]),
+                    "items": plan,
+                    "km": round(r["km"]),
+                    "places": len(r["done"]),
+                    "sunrise": wxd["sunrise"] if wxd else _fmt(sunrise),
+                    "sunset": wxd["sunset"] if wxd else _fmt(sunset),
+                    "weather": wxd,
+                }
+            )
+        # rainy-day plan B: swap exposed stops for covered ones when rain is likely
+        used = {i["title"] for dd in itinerary_days for i in dd["items"] if i["kind"] == "place"}
+        OUT = {"viewpoint", "water", "trek", "nature", "beach", "adventure", "wildlife"}
+        IN = {"culture", "market", "museum", "temple", "food", "experience", "heritage", "shopping"}
+        spare = [p for p in pool if p["name"] not in used and set(p.get("tags") or []) & IN and not set(p.get("tags") or []) & OUT]
+        for dd in itinerary_days:
+            w = dd.get("weather") or {}
+            prob, mm = w.get("rain_prob"), w.get("rain_mm") or 0
+            if not ((prob is not None and prob >= 60) or mm >= 8):
+                continue
+            exposed = [i["title"] for i in dd["items"] if i["kind"] == "place" and set(i.get("tags") or []) & OUT and not set(i.get("tags") or []) & IN]
+            covered_today = [i["title"] for i in dd["items"] if i["kind"] == "place" and set(i.get("tags") or []) & IN]
+            alts = [p["name"] for p in sorted(spare, key=lambda p: -(p.get("score") or 0))[:3]]
+            snow = (w.get("tmax") is not None and w["tmax"] <= 4)
+            dd["rain_plan"] = {
+                "chance": prob, "mm": round(mm, 1), "swap_out": exposed[:3], "indoor": alts, "keep": covered_today[:3],
+                "tip": ("Snow or sleet likely: roads to high points may shut; carry chains/4x4 taxi numbers, start late morning when roads are cleared, and keep a warm indoor option."
+                        if snow else "Heavy rain likely: do the covered stops first, keep viewpoints for a dry window, and skip trails/rocky beaches."
+                        if mm >= 15 else "Showers likely: carry a poncho, start early, and hold the viewpoints until it clears."),
+                "snow": snow,
+            }
+        for p in pool:
+            for k in ("_bearing", "_hours", "_r", "_win"):
+                p.pop(k, None)
+
+        it = {
+            "days": itinerary_days,
+            "total_km": round(total_km),
+            "optional": [{"name": p["name"], "why": p.get("why"), "score": p.get("score"), "image": p.get("image")} for p in (optional + leftover)[:10]],
+            "window": {"arrive_h": arr_win, "leave_h": leave_win},
+            "multi_day": [{"name": p["name"], "why": p.get("why") or p.get("description", "")[:140], "time_required": p.get("time_required"), "image": p.get("image")} for p in multi_day],
+            "speed_assumed_kmh": speed,
+        }
+        # LLM polish: titles, one-line story, photo moment per day
+        brief = "\n".join(
+            f"Day {dd['day']} ({dd['weekday']}): " + ", ".join(i["title"] for i in dd["items"] if i["kind"] == "place") for dd in itinerary_days
+        )
+        j = await self.ask(
+            "You write short, vivid, practical itinerary copy for Indian trips. No fluff.",
+            f"Destination {d['name']}. Weather {wx.get('summary','?')}.\n{brief}\n"
+            "Return JSON {\"days\":[{\"day\":1,\"title\":str<=28 (a theme, not a list of places),\"story\":str<=160,\"photo_moment\":str<=90,\"pro_tip\":str<=120}]}",
+            tier="fast",
+            max_tokens=900,
+        )
+        if j and isinstance(j.get("days"), list):
+            for row in j["days"]:
+                try:
+                    dd = itinerary_days[int(row["day"]) - 1]
+                except Exception:  # noqa: BLE001
+                    continue
+                if row.get("title"):
+                    title = str(row["title"]).strip()
+                    dd["title"] = title if len(title) <= 44 else title[:42].rsplit(" ", 1)[0] + "…"
+                dd["story"] = row.get("story")
+                dd["photo_moment"] = row.get("photo_moment")
+                dd["pro_tip"] = row.get("pro_tip")
+        trip["itinerary"] = it
+        trip["end_date"] = (start + timedelta(days=days - 1)).isoformat()
+        trip["nights"] = max(0, days - 1)
+        ctx.log(self.name, f"{days} days, {sum(dd['places'] for dd in itinerary_days)} places, ~{it['total_km']} km local")
+        ctx.save()
+        return it
+
+
+class BudgetAllocator(Agent):
+    name = "budget"
+    title = "Budget Allocator"
+    emoji = "💰"
+    description = "Splits the budget across travel, stay, food, local and shopping, and checks it is realistic."
+
+    async def run(self, ctx: TripContext, **kw) -> dict:
+        trip = ctx.trip
+        budget = float(trip["budget"])
+        n = int(trip.get("travellers") or 1)
+        days = int(trip.get("days") or 3)
+        nights = int(trip.get("nights") if trip.get("nights") is not None else max(0, days - 1))
+        km = float(trip.get("crow_km") or 300)
+        dest = trip["destination"]["name"]
+        style = travel_style(trip)
+
+        # 1) what each category realistically costs at minimum for this trip
+        petrol = (await fares_tool.fuel_price(trip["destination"].get("state"))).get("petrol", 102)
+        road_km = km * 1.25
+        # season / weekend / holiday multipliers for these dates + live web prices
+        try:
+            await pricing_tool.ensure(trip)
+            mk = await pricing_tool.market(trip)
+        except Exception as exc:  # noqa: BLE001
+            ctx.log(self.name, f"Live prices unavailable ({type(exc).__name__}); using season models", level="warn")
+            mk = {}
+        M, LM = (lambda k: pricing_tool.mult(trip, k)), (lambda k: pricing_tool.live_mult(trip, k))
+        okey = f"{trip['origin'].get('city','o')}>{dest}"
+        if km < 900:
+            bmk = mk.get("bus")
+            bm = (LM("bus_out") + LM("bus_ret")) / 2 if bmk else (M("bus_out") + M("bus_ret")) / 2
+            cheapest_bus = min(b["fare"] for b in fares_tool.bus_fares(road_km, okey, mult=bm, market=bmk))
+        else:
+            cheapest_bus = None
+        days_ahead = (date.fromisoformat(trip["start_date"]) - date.today()).days if trip.get("start_date") else 20
+        fl_mk = ((mk.get("flight") or {}).get("out")) if mk.get("flight") else None
+        fl = fares_tool.flight_fare(km, days_ahead, "o", dest, mult=(LM("flight_out") if fl_mk else M("flight_out")), market=fl_mk)
+        min_travel = (cheapest_bus or fl["fare"]) * 2 * n + 300 * n
+        tiers_live = pricing_tool.hotel_tiers(trip)
+        if nights:
+            if n <= 2 or not tiers_live.get("budget"):
+                min_stay = fares_tool.stay_cost("hostel" if n <= 2 else "budget", nights, n, dest, mult=M("stay"))["total"]
+            else:
+                min_stay = fares_tool.stay_cost("budget", nights, n, dest, mult=LM("stay"), live_per_night=tiers_live["budget"]["median"])["total"]
+        else:
+            min_stay = 0
+        min_food = fares_tool.food_cost("budget", days, n, dest, mult=M("food"))["total"]
+        lp, _lb = pricing_tool.rental_live(trip, "scooty")
+        min_local = fares_tool.rental_cost("scooty", days, 60 * days, petrol, dest, mult=1.0 if lp else M("rental"), live_per_day=lp)["total"] * max(1, math.ceil(n / 2)) + 100 * days * n
+        min_total = int(min_travel + min_stay + min_food + min_local)
+        mins = {"travel": min_travel, "stay": min_stay, "food": min_food, "local": min_local}
+
+        # 2) spread whatever is above the minimum by travel style
+        weights = {
+            "budget": {"travel": 0.10, "stay": 0.22, "food": 0.18, "local": 0.10, "shopping": 0.15, "buffer": 0.25},
+            "balanced": {"travel": 0.18, "stay": 0.32, "food": 0.18, "local": 0.08, "shopping": 0.12, "buffer": 0.12},
+            "comfort": {"travel": 0.25, "stay": 0.38, "food": 0.17, "local": 0.06, "shopping": 0.08, "buffer": 0.06},
+        }.get(style, {})
+        if not weights:
+            weights = {"travel": 0.18, "stay": 0.32, "food": 0.18, "local": 0.08, "shopping": 0.12, "buffer": 0.12}
+        if not nights:
+            weights["stay"] = 0.0
+        ws = sum(weights.values())
+        weights = {k: v / ws for k, v in weights.items()}
+        if budget >= min_total * 1.05:
+            surplus = budget - min_total
+            raw = {k: mins.get(k, 0) + surplus * weights[k] for k in weights}
+        else:
+            # below the minimum: keep the same proportions as the minimums, with a thin buffer
+            core = budget * 0.95
+            raw = {k: (mins[k] / max(min_total, 1)) * core for k in mins}
+            raw["shopping"] = budget * 0.02
+            raw["buffer"] = budget * 0.03
+        shares = {k: v / max(budget, 1) for k, v in raw.items()}
+        # learned preference: if the user edited allocations before, lean a little towards it
+        for k in shares:
+            p = memory.prior("share", f"alloc:{k}")
+            if p and p["n"] >= 2:
+                shares[k] = 0.8 * shares[k] + 0.2 * p["value"]
+        s_ = sum(shares.values())
+        shares = {k: v / s_ for k, v in shares.items()}
+        order = ["travel", "stay", "food", "local", "shopping", "buffer"]
+        alloc = {k: inr(budget * shares.get(k, 0)) for k in order}
+        alloc["buffer"] += int(budget) - sum(alloc.values())
+
+        comfy_total = int(min_total * 1.9)
+        if budget < min_total * 0.95:
+            level = "tight"
+        elif budget < comfy_total:
+            level = "ok"
+        else:
+            level = "comfortable"
+        notes = []
+        if level == "tight":
+            notes.append(f"Minimum realistic cost is about ₹{min_total:,} for {n} traveller(s). Expect compromises: non-AC bus, dorm/homestay, shared rental.")
+            notes.append("Travel on weekdays and book the bus 5–7 days ahead to stay in range.")
+        elif level == "ok":
+            notes.append(f"Workable. Bare-minimum is ~₹{min_total:,}; your budget leaves ₹{int(budget - min_total):,} for comfort upgrades.")
+        else:
+            notes.append(f"Comfortable: you can upgrade to AC sleeper/3A and a mid-range resort (~₹{comfy_total:,} covers all that).")
+        pr = trip.get("pricing") or {}
+        if pr.get("level") == "peak" or pr.get("holidays") or pr.get("events"):
+            notes.append("Your dates are in a pricey window (" + ", ".join(([pr.get("label")] if pr.get("level") == "peak" else []) + pr.get("holidays", []) + pr.get("events", [])) + "). Check the cheapest-dates strip to save.")
+        elif pr.get("level") == "off":
+            notes.append(f"Off-season dates: stays and rentals are cheaper than usual{' (but check what is shut)' if pr.get('mode') else ''}.")
+        hints = {
+            "travel": "To-and-fro intercity + last-mile cabs/Rapido + airport/stand transfers.",
+            "stay": f"{nights} night(s). Rooms are per 2 people; dorms per person.",
+            "food": f"{days} day(s) × {n} person(s). Street food days balance one nice dinner.",
+            "local": "Scooty/bike rent, fuel, entry tickets, parking, guides/boat rides.",
+            "shopping": "Spices, coffee, handicrafts, souvenirs—keep cash for small shops.",
+            "buffer": "Unplanned: a tow, a missed bus, rain-day indoor activity.",
+        }
+        advice = {
+            "level": level,
+            "min_realistic": min_total,
+            "comfortable_at": comfy_total,
+            "per_person": int(budget / n),
+            "per_person_day": int(budget / n / max(1, days)),
+            "notes": notes,
+            "hints": hints,
+            "breakdown_min": {"travel": int(min_travel), "stay": int(min_stay), "food": int(min_food), "local": int(min_local)},
+        }
+        trip["allocation"] = alloc
+        trip["allocation_auto"] = dict(alloc)
+        trip["budget_advice"] = advice
+        trip["price_outlook"] = pricing_tool.summary(trip)
+        ctx.log(self.name, f"₹{int(budget):,} → travel {alloc['travel']:,} · stay {alloc['stay']:,} · food {alloc['food']:,} · local {alloc['local']:,} · shopping {alloc['shopping']:,} ({level})")
+        ctx.save()
+        return {"allocation": alloc, "advice": advice}
