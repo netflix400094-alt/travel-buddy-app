@@ -137,8 +137,8 @@ Prices follow the calendar, not a flat average:
   built from the public repo `netflix400094-alt/travel-buddy-app` (code only; keys live in Render's settings).
   Sleeps after 15 min idle (first visit then takes ~1 min). Learned data resets on each redeploy, starting
   again from `backend/seed` (rebuild it with `backend/make_seed.py`).
-- **Update the online copy:** `git push public main` (Render auto-deploys). To change keys, edit `.env` and
-  run `backend\.venv\Scripts\python.exe deploy_render.py` (reads `RENDER_API_KEY` from `.env`).
+- **Update the online copy:** `git push public main`, then run `backend\.venv\Scripts\python.exe deploy_render.py`
+  (it re-sends the keys from `.env` and starts a deploy; Render can't see pushes to a public repo by itself).
 
 ## Built-in safety logic
 - **Daylight riding:** bike options only ride in daylight; long rides are marked "not advised".

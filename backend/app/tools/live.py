@@ -160,12 +160,64 @@ async def flight_quotes(o_city: str, d_city: str) -> dict | None:
 # ---------------------------------------------------------------- hotels
 
 
+async def usd_inr() -> float:
+    """Today's USD→INR rate (free, no key), cached for a day; 88 if the service is down."""
+    j = await http.get_json("https://open.er-api.com/v6/latest/USD", ttl=24 * 3600)
+    try:
+        v = float(((j or {}).get("rates") or {}).get("INR") or 0)
+    except (TypeError, ValueError):
+        v = 0
+    return v if 60 < v < 150 else 88.0
+
+
+async def _hotels_via_tavily(url: str, slug: str) -> dict | None:
+    """Fallback when Holidify blocks the server's IP (cloud hosts): Tavily fetches the page for us."""
+    import os
+
+    from .reviews import _budget_ok, _spend
+
+    key = os.getenv("TAVILY_API_KEY", "").strip()
+    if not key or not _budget_ok("tavily"):
+        return None
+    r = await http.request("POST", "https://api.tavily.com/extract", json_body={"urls": [url], "format": "markdown", "extract_depth": "basic"},
+                           headers={"Authorization": f"Bearer {key}"}, ttl=24 * 3600, timeout=60, retries=1)
+    if r is None or r.status_code != 200:
+        return None
+    if not r.extensions.get("from_cache"):
+        _spend("tavily")
+    try:
+        md = ((r.json().get("results") or [{}])[0].get("raw_content")) or ""
+    except Exception:  # noqa: BLE001
+        return None
+    rate = await usd_inr()
+    out = []
+    for block in re.split(r"(?m)^###\s+\d+\.\s+", md)[1:]:
+        lines = [x.strip() for x in block.splitlines() if x.strip() and not x.strip().startswith("![")]
+        if not lines:
+            continue
+        name = lines[0][:70]
+        m = re.search(r"(₹|\$)\s?([\d,]+(?:\.\d+)?)\s*\n?\s*onwards", block)
+        if not m:
+            continue
+        v = float(m.group(2).replace(",", ""))
+        price = int(round(v * rate if m.group(1) == "$" else v))
+        area = next((x for x in lines[1:4] if re.search(r"\bfrom\b|\bnear\b|\bkm", x, re.I)), "")
+        rev = re.search(r"\(([\d,]+)\s*reviews?\)", block)
+        if 300 <= price <= 150000:
+            out.append({"name": name, "area": area[:60], "stars": 0, "rating": None, "reviews": _num(rev.group(1)) if rev else 0, "price": price})
+    if not out:
+        return None
+    for h in out:
+        memory.record("price", f"hotel:{slug}:{h['name'][:40].lower()}", h["price"], source="holidify via tavily", confidence=0.6)
+    return {"hotels": out, "url": url, "basis": "Holidify hotel list (prices seen today)"}
+
+
 async def hotel_quotes(slug: str) -> dict | None:
     """Hotels with price/night, stars, guest rating and area from Holidify (Agoda-fed)."""
     url = f"https://www.holidify.com/places/{slug}/hotels-where-to-stay.html"
     html = await http.get_text(url, ttl=24 * 3600, headers=UA)
     if not html or "content-card-footer" not in html:
-        return None
+        return await _hotels_via_tavily(url, slug)
     parts = re.split(r'<div class="content-card-footer"', html)
     out = []
     for i in range(len(parts) - 1):
@@ -183,7 +235,7 @@ async def hotel_quotes(slug: str) -> dict | None:
             out.append({"name": name[:70], "area": (area[0] if area else "")[:60], "stars": tail[tail.rfind("<h3"):].count("icon-filled-star"),
                         "rating": float(rating[-1]) if rating else None, "reviews": _num(reviews[-1]) if reviews else 0, "price": price})
     if not out:
-        return None
+        return await _hotels_via_tavily(url, slug)
     for h in out:
         memory.record("price", f"hotel:{slug}:{h['name'][:40].lower()}", h["price"], source="holidify", confidence=0.7)
     return {"hotels": out, "url": url, "basis": "Holidify hotel list (prices seen today)"}
