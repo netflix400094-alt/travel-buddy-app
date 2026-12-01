@@ -133,9 +133,12 @@ Prices follow the calendar, not a flat average:
 - **Online now (free, no account):** `powershell -ExecutionPolicy Bypass -File go-online.ps1` asks for a
   passcode (first time), starts the app and prints a `https://….trycloudflare.com` link. It works while the
   PC and that window are on; the link changes each run.
-- **Permanent address:** push this folder to a private GitHub repo, then on render.com: New → Blueprint →
-  pick the repo (uses `render.yaml` + `Dockerfile`), paste your keys and `APP_PASSCODE` under Environment.
-  The free plan sleeps after 15 min idle and resets the learned-price database on redeploys.
+- **Permanent address (live):** https://travel-buddy-b3rx.onrender.com — Render free plan, Singapore,
+  built from the public repo `netflix400094-alt/travel-buddy-app` (code only; keys live in Render's settings).
+  Sleeps after 15 min idle (first visit then takes ~1 min). Learned data resets on each redeploy, starting
+  again from `backend/seed` (rebuild it with `backend/make_seed.py`).
+- **Update the online copy:** `git push public main` (Render auto-deploys). To change keys, edit `.env` and
+  run `backend\.venv\Scripts\python.exe deploy_render.py` (reads `RENDER_API_KEY` from `.env`).
 
 ## Built-in safety logic
 - **Daylight riding:** bike options only ride in daylight; long rides are marked "not advised".

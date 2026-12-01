@@ -16,6 +16,6 @@ backend/.venv
 backend/runtime
 backend/static
 frontend/dist
-tools
+/tools
 *.env
 .env
