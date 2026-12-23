@@ -9,13 +9,13 @@ function Dots({ v, max = 5, color }: { v: number; max?: number; color: string })
   return <span className="inline-flex gap-0.5">{Array.from({ length: max }).map((_, i) => <span key={i} className={`h-1.5 w-3 rounded-full ${i < v ? color : 'bg-white/10'}`} />)}</span>
 }
 
-const AVAIL_TONE: Record<string, any> = { AVL: 'teal', RAC: 'gold', WL: 'ember', REGRET: 'ember', DEPARTED: 'mist', NA: 'mist', UNKNOWN: 'mist' }
+const AVAIL_TONE: Record<string, any> = { AVL: 'teal', RAC: 'gold', WL: 'ember', REGRET: 'ember', DEPARTED: 'mist', NA: 'mist', UNKNOWN: 'mist', NOT_RUNNING: 'mist' }
 
 export function AvailChip({ cls, st }: { cls: string; st: any }) {
   if (!st) return null
   const label = st.kind === 'UNKNOWN' ? 'not checked' : st.raw
   const live = st.source === 'irctc live'
-  const title = live ? 'Live from the IRCTC reservation system' : st.kind === 'UNKNOWN' ? 'Nobody checked this class recently; open IRCTC to see it' : `From erail's shared cache${st.updated ? ` (updated ${st.updated})` : ''}`
+  const title = st.kind === 'NOT_RUNNING' ? `IRCTC says this train ${st.reason || 'does not run here on this date'}` : live ? 'Live from the IRCTC reservation system' : st.kind === 'UNKNOWN' ? 'Nobody checked this class recently; open IRCTC to see it' : `From erail's shared cache${st.updated ? ` (updated ${st.updated})` : ''}`
   return <span title={title}><Chip tone={AVAIL_TONE[st.kind] || 'mist'} className="!text-[10px]">{live ? '⚡ ' : ''}{cls}: {label}{st.chance != null ? ` · ${Math.round(st.chance * 100)}%` : ''}</Chip></span>
 }
 

@@ -75,9 +75,13 @@ class Agent:
         if not self.llm.available:
             return None
         try:
-            return await asyncio.wait_for(self.llm.complete(system, user, **kw), timeout=90)
+            out = await asyncio.wait_for(self.llm.complete(system, user, **kw), timeout=90)
         except Exception:  # noqa: BLE001
             return None
+        if kw.get("json_mode", True) and not isinstance(out, dict):
+            # models sometimes answer a JSON object request with a bare list or text: callers expect a dict
+            return {"_list": out} if isinstance(out, list) else None
+        return out
 
 
 def inr(v: float | int | None) -> int:

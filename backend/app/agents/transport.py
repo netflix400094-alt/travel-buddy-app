@@ -216,6 +216,10 @@ class TransportPlanner(Agent):
                 drd = dist.get("drail_dest") if d_rail and ds_["code"] == d_rail[0]["code"] else None
                 if not drd:
                     drd = await routing.drive(ds_["lat"], ds_["lon"], d["lat"], d["lon"])
+                elev = (trip.get("weather") or {}).get("elevation") or 0
+                hill = elev > 1200
+                if hill:  # mountain roads (NJP→Darjeeling, Kalka→Shimla) run ~25 km/h, far slower than routing engines assume
+                    drd = dict(drd, hours=round(max(drd["hours"], drd["km"] / 24), 2))
                 arr_st = _h(t["arr"])
                 night_arrival = arr_st < 4.5 or arr_st >= 23
                 onward_start = 5.5 if arr_st < 4.5 else arr_st + 0.4
@@ -226,8 +230,17 @@ class TransportPlanner(Agent):
                 rmode = "rapido_bike" if n == 1 and dist["home_rail"]["km"] < 25 else "cab_mini"
                 # return: after a last-day checkout (~2 PM) plus the road hop back to the station
                 ready_h = 14.0 + drd["hours"] + 0.75
-                ret_trains = [x for x in await T.search_direct(ds_["code"], os_["code"], ret, classes=[cls or "SL"]) if _h(x["dep"]) >= ready_h]
-                ret_t = max(ret_trains, key=lambda x: ((x.get("availability", {}).get(cls or "SL", {}) or {}).get("chance") or 0.3) - x["duration_h"] / 48) if ret_trains else None
+                ret_classes = ["SL", "3A", "2A", "3E", "CC", "2S"]
+                ret_trains = [x for x in await T.search_direct(ds_["code"], os_["code"], ret, classes=ret_classes) if _h(x["dep"]) >= ready_h]
+                ret_pick = []
+                for x in ret_trains:  # each return train gets its own class (a Tejas has no sleeper berths)
+                    rc, rs = _pick_class(x, ret_classes, comfort=(travel_style(trip) == "comfort"))
+                    if not rc or rc not in x["fares"]:
+                        continue
+                    ch = (rs or {}).get("chance")
+                    ret_pick.append(((ch if ch is not None else 0.3) * 3 - x["duration_h"] / 16 - x["fares"][rc] / max(budget_travel_pp or 3000, 1), x, rc, rs or {}))
+                ret_pick.sort(key=lambda z: -z[0])
+                ret_t, ret_cls, rst = (ret_pick[0][1], ret_pick[0][2], ret_pick[0][3]) if ret_pick else (None, None, {})
                 avail_txt = (st or {}).get("raw") or "not cached — check link"
                 legs_b = [
                     {"mode": "ride", "icon": MODE_ICON["cab"], "from": hn, "to": os_["name"], "title": "Cab/Rapido to station", "depart": _clock(_h(t["dep"]) - dist["home_rail"]["hours"] - 0.75), "arrive": _clock(_h(t["dep"]) - 0.6),
@@ -239,15 +252,16 @@ class TransportPlanner(Agent):
                     {"mode": onward, "icon": MODE_ICON["bus" if onward == "bus" else "cab"], "from": ds_["name"], "to": dname, "title": ("Local bus" if onward == "bus" else "Cab") + f" to {dname}", "cost": onward_cost, "km": drd["km"], "duration_h": drd["hours"],
                      "depart": _clock(onward_start), "arrive": _clock(onward_start + drd["hours"]),
                      "detail": (f"You reach {ds_['name']} at {t['arr']}; wait in the station waiting hall until the first bus (~5:30 AM). " if night_arrival else "")
-                     + f"{drd['km']} km, ~{_hours(drd['hours'])}. " + ("KSRTC/private buses every 20–30 min from the stand next to the station." if onward == "bus" else "Pre-paid taxi counter outside the station.")},
+                     + f"{drd['km']} km, ~{_hours(drd['hours'])}. " + (("Shared jeeps/taxis and state buses leave from outside the station; hill roads are slow." if hill else "State and private buses run often from the stand near the station.") if onward == "bus" else "Pre-paid taxi counter outside the station.")},
                     local_leg,
                 ]
                 if ret_t:
-                    rst = (ret_t.get("availability", {}) or {}).get(cls or "SL") or {}
                     legs_b += [
-                        {"mode": onward, "icon": MODE_ICON["bus" if onward == "bus" else "cab"], "from": dname, "to": ds_["name"], "title": "Back to station", "depart": _clock(_h(ret_t["dep"]) - drd["hours"] - 1.0), "arrive": _clock(_h(ret_t["dep"]) - 0.75), "cost": onward_cost, "km": drd["km"], "duration_h": drd["hours"], "detail": f"{drd['km']} km; keep 45 min slack for ghat traffic."},
-                        {"mode": "train", "icon": MODE_ICON["train"], "from": ds_["name"], "to": os_["name"], "title": f"{ret_t['number']} {ret_t['name']} · {cls or 'SL'} (return)", "depart": ret_t["dep"], "arrive": ret_t["arr"] + (" (+1 day)" if ret_t["arr_date"] != ret_t["dep_date"] else ""),
-                         "cost": (ret_t["fares"].get(cls or "SL") or fare) * n, "duration_h": ret_t["duration_h"], "detail": f"availability: {rst.get('raw') or 'not cached'}", "links": ret_t.get("links"), "availability": ret_t.get("availability")},
+                        {"mode": onward, "icon": MODE_ICON["bus" if onward == "bus" else "cab"], "from": dname, "to": ds_["name"], "title": "Back to station", "depart": _clock(_h(ret_t["dep"]) - drd["hours"] - 1.0), "arrive": _clock(_h(ret_t["dep"]) - 0.75), "cost": onward_cost, "km": drd["km"], "duration_h": drd["hours"], "detail": f"{drd['km']} km; keep 45 min slack for " + ("ghat roads and traffic." if (trip.get("weather") or {}).get("elevation", 0) and (trip.get("weather") or {}).get("elevation", 0) > 600 else "city traffic.")},
+                        {"mode": "train", "icon": MODE_ICON["train"], "from": ds_["name"], "to": os_["name"], "title": f"{ret_t['number']} {ret_t['name']} · {ret_cls} (return)", "depart": ret_t["dep"], "arrive": ret_t["arr"] + (" (+1 day)" if ret_t["arr_date"] != ret_t["dep_date"] else ""),
+                         "cost": ret_t["fares"][ret_cls] * n, "duration_h": ret_t["duration_h"],
+                         "detail": f"{_hours(ret_t['duration_h'])} · availability {ret_cls}: {rst.get('raw') or 'not checked — tap ⚡ in the Trains tab'}" + (f" (confirm chance {int(rst['chance']*100)}%)" if rst.get("chance") is not None else "") + f". Runs {ret_t['days_str']}.",
+                         "links": ret_t.get("links"), "availability": ret_t.get("availability")},
                         {"mode": "ride", "icon": MODE_ICON["cab"], "from": os_["name"], "to": hn, "title": "Cab/Rapido home", "cost": ride_r[rmode] * (n if rmode == "rapido_bike" else 1), "km": dist["home_rail"]["km"], "duration_h": dist["home_rail"]["hours"]},
                     ]
                 else:
@@ -410,7 +424,7 @@ class TransportPlanner(Agent):
             "Return JSON {\"options\":[{\"id\":str,\"tagline\":str<=110,\"best_for\":str<=60,\"safety_notes\":[str],\"pro_tip\":str<=140}]} — safety_notes max 3, concrete (times, roads, checkposts).",
             tier="smart", max_tokens=1400,
         )
-        if j and isinstance(j.get("options"), list):
+        if isinstance(j, dict) and isinstance(j.get("options"), list):
             byid = {op["id"]: op for op in options}
             for row in j["options"]:
                 op = byid.get(row.get("id"))

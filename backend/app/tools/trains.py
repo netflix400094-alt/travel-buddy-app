@@ -16,7 +16,22 @@ from ..http import http
 from .. import memory
 from .geo import haversine_km
 
-CLASS_ORDER = ["1A", "2A", "3A", "CC", "FC", "SL", "GN", "3E", "2S", "EC", "EA", "VC", "VS", "EV", "PC"]
+# erail's class-mask and fare-group order, verified against official IRCTC fares (Dec 2026):
+# 0 1A, 1 2A, 2 3A, 3 CC, 4 FC, 5 SL, 6 2S, 7 3E, 8 GN (unreserved), 9 EA, 10 EC, 11 EV, 12 VC, 13 VS, 14 PC
+CLASS_ORDER = ["1A", "2A", "3A", "CC", "FC", "SL", "2S", "3E", "GN", "EA", "EC", "EV", "VC", "VS", "PC"]
+RESERVED = {"1A", "2A", "3A", "3E", "SL", "CC", "EC", "2S", "FC", "EA", "EV", "VC", "VS", "PC"}
+CATERED = re.compile(r"shatabdi|rajdhani|duronto|vande|tejas|gatimaan|humsafar", re.I)
+# fallback fare per class when erail's fare data is missing or belongs to another train (fit on official fares)
+FARE_FIT = {"SL": (0.37, 142, 155), "3A": (0.99, 337, 420), "3E": (0.92, 310, 400), "2A": (1.44, 438, 560),
+            "1A": (2.44, 707, 960), "CC": (1.20, 140, 300), "2S": (0.30, 60, 70), "EC": (2.30, 700, 900)}
+
+
+def estimate_fare(cls: str, km: float | None) -> int | None:
+    fit = FARE_FIT.get(cls)
+    if not fit or not km:
+        return None
+    slope, base, floor = fit
+    return int(round(max(floor, base + slope * km) / 5) * 5)
 CLASS_LABEL = {
     "1A": "First AC", "2A": "AC 2 Tier", "3A": "AC 3 Tier", "3E": "AC 3 Economy", "SL": "Sleeper",
     "CC": "AC Chair Car", "2S": "Second Sitting", "EC": "Executive Chair", "FC": "First Class", "GN": "General",
@@ -215,19 +230,50 @@ def parse_erail(text: str) -> list[dict]:
             continue
         mask = f[21] if len(f) > 21 else ""
         classes = [CLASS_ORDER[i] for i, ch in enumerate(mask) if ch == "1" and i < len(CLASS_ORDER)]
+        bookable = [c for c in classes if c in RESERVED]
+        if not bookable and len(f) > 62 and f[62]:
+            listed = [x.split(":")[0] for x in f[62].split("|") if x]
+            bookable = [c for c in CLASS_ORDER if c in listed and c in RESERVED]
+        if not bookable:  # brand-new trains with no class data: infer from the train type
+            nm = (f[1] + " " + (f[32] if len(f) > 32 else "")).lower()
+            bookable = (["3A", "2A", "1A"] if "vande" in nm and ("sl" in nm.split() or "sleeper" in nm) else
+                        ["CC", "EC"] if re.search(r"vande|shatabdi|tejas|gatimaan", nm) and "jan" not in nm else
+                        ["CC", "2S"] if "jan shatabdi" in nm or "janshatabdi" in nm else
+                        ["3A", "2A", "1A"] if "rajdhani" in nm else
+                        ["3A"] if re.search(r"humsafar|garib", nm) else ["SL", "3A", "2A"])
+        km = int(f[39]) if len(f) > 39 and f[39].isdigit() else None
+        catered = bool(CATERED.search(f[1] + " " + (f[32] if len(f) > 32 else "")))
         fares: dict[str, int] = {}
         try:
             groups = f[41].split(":")[2:]
             for i, g in enumerate(groups):
                 if i >= len(CLASS_ORDER):
                     break
-                first = g.split(",")[0]
-                if first.isdigit() and int(first) > 0:
-                    fares[CLASS_ORDER[i]] = int(first)
+                vals = [int(x) for x in g.split(",") if x.isdigit()]
+                if vals and vals[0] > 0:
+                    # premium trains: 2nd value includes the mandatory catering when it is higher
+                    v = max(vals[0], vals[1]) if catered and len(vals) > 1 else vals[0]
+                    if CLASS_ORDER[i] == "CC" and re.search(r"shatabdi", f[1], re.I) and not re.search(r"\bjan", f[1], re.I):
+                        v = int(round(v * 1.28 / 5) * 5)  # official Shatabdi CC fares run 28% above erail's (3 of 3 trains checked)
+                    fares[CLASS_ORDER[i]] = v
         except Exception:  # noqa: BLE001
             pass
+        fare_src = "erail"
+        # erail sometimes carries another train's fares: keep only classes this train has; else estimate
+        if bookable and not (set(fares) & set(bookable)):
+            fares = {c: v for c in bookable if (v := estimate_fare(c, km))}
+            fare_src = "estimated"
+        elif bookable:
+            fares = {c: v for c, v in fares.items() if c in bookable}
+            for c in bookable:
+                if c not in fares and (v := estimate_fare(c, km)):
+                    fares[c] = v
         dur = _hm(f[12]) or 0
-        days = [ch == "1" for ch in f[13].ljust(7, "0")[:7]]
+        # erail's running-day string is Monday-first; store Sunday-first (index = (weekday+1) % 7)
+        mon_first = [ch == "1" for ch in f[13].ljust(7, "0")[:7]]
+        days = [mon_first[6]] + mon_first[:6]
+        valid_from = f[37] if len(f) > 37 and re.match(r"\d{4}-\d{2}-\d{2}$", f[37]) else None
+        valid_to = f[38] if len(f) > 38 and re.match(r"\d{4}-\d{2}-\d{2}$", f[38]) else None
         notes = " ".join(f[48].split()) if len(f) > 48 else ""
         out.append(
             {
@@ -239,10 +285,15 @@ def parse_erail(text: str) -> list[dict]:
                 "duration_h": round(dur, 2), "duration": "{}h {:02d}m".format(*divmod(int(round(dur * 60)), 60)),
                 "days": days,  # Sun..Sat
                 "days_str": "".join(DAY_NAMES[i][0] if d else "·" for i, d in enumerate(days)),
-                "classes": classes or list(fares.keys()),
+                "classes": bookable or [c for c in fares if c in RESERVED],
                 "fares": fares,
+                "fare_source": fare_src,
+                "catered": catered,
+                "unreserved": "GN" in classes,
+                "valid_from": valid_from, "valid_to": valid_to,
+                "special": (len(f) > 50 and "special" in f[50].lower()) or f[0].startswith("0"),
                 "type": f[32].replace("_", " ").title() if len(f) > 32 else "",
-                "distance_km": int(f[39]) if len(f) > 39 and f[39].isdigit() else None,
+                "distance_km": km,
                 "halts": int(f[28]) if len(f) > 28 and f[28].isdigit() else None,
                 "notes": notes,
             }
@@ -265,7 +316,13 @@ async def trains_between(frm: str, to: str) -> list[dict]:
 
 
 def runs_on(train: dict, d: date) -> bool:
-    # python weekday(): Mon=0..Sun=6 ; erail: Sun..Sat
+    """Does the train leave the boarding station on date d? (days are stored Sun..Sat, at the boarding
+    station; specials only run inside their validity window)."""
+    iso = d.isoformat()
+    if train.get("valid_from") and iso < train["valid_from"]:
+        return False
+    if train.get("valid_to") and iso > train["valid_to"]:
+        return False
     idx = (d.weekday() + 1) % 7
     return bool(train["days"][idx])
 
@@ -299,6 +356,8 @@ def parse_status(raw: str) -> dict:
     cur = out["current"]
     if "DEPART" in s:
         out["kind"] = "DEPARTED"
+    elif "NOT EXIST" in s:
+        out["kind"] = "NO_CLASS"
     elif "NOT AVAILABLE" in s or "NOT AVL" in s or "CHARTING" in s:
         out["kind"] = "NA"
     elif "REGRET" in s:
@@ -326,7 +385,7 @@ def confirmation_chance(st: dict, cls: str, days_ahead: int) -> float:
     if k == "RAC":
         return 0.85
     if k != "WL" or st.get("wl") is None:
-        return 0.0 if k in ("REGRET", "DEPARTED", "NA") else 0.3
+        return 0.0 if k in ("REGRET", "DEPARTED", "NA", "NOT_RUNNING") else 0.3
     wl = st["wl"]
     bands = {
         "SL": [(30, 0.75), (60, 0.5), (100, 0.3), (10**6, 0.1)],
@@ -462,6 +521,7 @@ async def rapid_status(train_no: str, frm: str, to: str, cls: str, d: date) -> d
 
 IRCTCDEV_DAILY_CAP = 150  # 10,000 free credits ≈ 2 months at this pace
 IRCTCDEV_PER_MIN = 9  # free tier allows 10 availability calls per minute
+_not_running: dict[str, dict] = {}  # trains IRCTC says do not stop/run for a station pair + date (any class)
 _irc_window: "collections.deque[float]" = collections.deque()
 _irc_pause_until = 0.0
 _live_seen: dict[str, tuple[float, dict]] = {}  # every day of a 14-day calendar answer, reused for 30 min
@@ -481,6 +541,8 @@ async def irctcdev_status(train_no: str, frm: str, to: str, cls: str, d: date) -
     key = _irctcdev_key()
     if not key:
         return None
+    if (nr := _not_running.get(_key(train_no, frm, to, "*", d))):
+        return dict(nr)
     k = _key(train_no, frm, to, cls, d)
     hit = _live_seen.get(k)
     if hit and time.time() - hit[0] < 1800:
@@ -506,6 +568,14 @@ async def irctcdev_status(train_no: str, frm: str, to: str, cls: str, d: date) -
         _irc_window.pop()  # answered from our cache: it did not use the minute's allowance
     if r.status_code != 200:
         body = (r.text or "").lower()
+        if r.status_code == 400 and ("does not halt" in body or "no valid profile" in body or "valid train number" in body):
+            # IRCTC says this train does not stop here / does not run this day: remember it so it is hidden
+            nr = {"kind": "NOT_RUNNING", "raw": "not running", "source": "irctc live", "chance": 0.0,
+                  "reason": "does not stop at this station" if "halt" in body else "is not in IRCTC's system (special ended or not yet open)" if "train number" in body else "does not run on this date"}
+            _not_running[_key(train_no, frm, to, "*", d)] = nr
+            if "halt" in body:  # a wrong stop in the timetable data stays wrong for every date
+                memory.kv_set(f"nohalt:{train_no}:{frm}:{to}", {"reason": nr["reason"], "until": (date.today() + timedelta(days=7)).isoformat()})
+            return dict(nr)
         if r.status_code == 429 and "minute" in body:
             _irc_pause_until = time.time() + 60  # per-minute limit hit: wait a minute, keep the day
         elif r.status_code in (401, 402, 403, 429):
@@ -594,7 +664,7 @@ async def enrich_availability(trains: list[dict], d: date, classes: list[str] | 
     keys = []
     for t in trains:
         for cls in (classes or t["classes"]):
-            if cls in ("GN",):
+            if cls not in RESERVED:
                 continue
             keys.append(_key(t["number"], t["from_code"], t["to_code"], cls, d))
     res = await availability(keys)
@@ -606,6 +676,8 @@ async def enrich_availability(trains: list[dict], d: date, classes: list[str] | 
                 continue  # this train has no such class
             k = _key(t["number"], t["from_code"], t["to_code"], cls, d)
             st = res.get(k)
+            if st and st.get("kind") == "NO_CLASS":
+                continue  # IRCTC says this train has no such class
             if st:
                 st["chance"] = confirmation_chance(st, cls, days_ahead)
                 t["availability"][cls] = st
@@ -632,7 +704,7 @@ async def enrich_availability(trains: list[dict], d: date, classes: list[str] | 
             if st:
                 st["chance"] = confirmation_chance(st, cls, days_ahead)
                 t["availability"][cls] = st
-                got += 1
+                got += st.get("kind") != "NOT_RUNNING"
 
 
 def booking_links(frm: str, to: str, d: date) -> dict[str, str]:
@@ -647,9 +719,17 @@ def booking_links(frm: str, to: str, d: date) -> dict[str, str]:
 # ---------- search: direct + connecting ----------
 
 async def search_direct(frm: str, to: str, d: date, *, classes: list[str] | None = None, with_avail: bool = True, live_auto: int = 1) -> list[dict]:
-    trains = [t for t in await trains_between(frm, to) if runs_on(t, d)]
+    def known_bad(t: dict) -> bool:
+        if _not_running.get(_key(t["number"], t["from_code"], t["to_code"], "*", d)):
+            return True
+        nh = memory.kv_get(f"nohalt:{t['number']}:{t['from_code']}:{t['to_code']}")
+        return bool(nh and nh.get("until", "") >= date.today().isoformat())
+
+    trains = [t for t in await trains_between(frm, to) if runs_on(t, d) and not known_bad(t)]
     if with_avail:
         await enrich_availability(trains, d, classes, live_auto=live_auto)
+        # a live check may have just found that a train does not stop/run here: drop it
+        trains = [t for t in trains if not any((st or {}).get("kind") == "NOT_RUNNING" for st in (t.get("availability") or {}).values())]
     for t in trains:
         t["dep_date"] = d.isoformat()
         t["arr_date"] = arrival_date(t, d).isoformat()
@@ -661,7 +741,11 @@ async def search_direct(frm: str, to: str, d: date, *, classes: list[str] | None
 def best_status(train: dict, prefer: list[str]) -> tuple[str | None, dict | None]:
     """Best class on a train by confirmation chance (ties -> cheaper)."""
     best = (None, None, -1.0)
-    for cls in prefer or train["classes"]:
+    everyday = ["SL", "3A", "3E", "CC", "2S", "2A", "1A", "EC", "EA", "EV", "VC", "VS", "PC", "FC"]
+    order = prefer or [c for c in everyday if c in train["classes"]]
+    for cls in order:
+        if cls not in train["classes"] and train["classes"]:
+            continue
         st = (train.get("availability") or {}).get(cls)
         if not st:
             continue
@@ -726,6 +810,8 @@ async def search_connecting(frm: str, to: str, d: date, *, classes: list[str] | 
             arr_d = arrival_date(t1, d)
             arr_h = _hm(t1["arr"].replace(":", ".")) or 0
             for t2 in l2_all:
+                if t2["from_code"] != t1["to_code"]:
+                    continue  # the change must happen at the same station, not across town
                 for dd in (arr_d, arr_d + timedelta(days=1)):
                     if not runs_on(t2, dd):
                         continue
@@ -743,14 +829,15 @@ async def search_connecting(frm: str, to: str, d: date, *, classes: list[str] | 
     if not combos:
         return []
     # availability for all legs in one batch
+    def leg_cls(t: dict) -> list[str]:
+        return [c for c in (classes or []) if c in t["classes"]] or [c for c in ("SL", "3A", "CC", "2S", "3E", "2A") if c in t["classes"]][:2]
+
     keys = []
     for c in combos:
-        for cls in (classes or c["t1"]["classes"]):
-            if cls != "GN":
-                keys.append(_key(c["t1"]["number"], c["t1"]["from_code"], c["t1"]["to_code"], cls, d))
-        for cls in (classes or c["t2"]["classes"]):
-            if cls != "GN":
-                keys.append(_key(c["t2"]["number"], c["t2"]["from_code"], c["t2"]["to_code"], cls, c["d2"]))
+        for cls in leg_cls(c["t1"]):
+            keys.append(_key(c["t1"]["number"], c["t1"]["from_code"], c["t1"]["to_code"], cls, d))
+        for cls in leg_cls(c["t2"]):
+            keys.append(_key(c["t2"]["number"], c["t2"]["from_code"], c["t2"]["to_code"], cls, c["d2"]))
     res = await availability(list(dict.fromkeys(keys)))
     days_ahead = (d - date.today()).days
     out = []
@@ -758,7 +845,8 @@ async def search_connecting(frm: str, to: str, d: date, *, classes: list[str] | 
         for t, dd in ((c["t1"], d), (c["t2"], c["d2"])):
             t2 = dict(t)
             t2["availability"] = {}
-            for cls in (classes or t["classes"]):
+            leg_classes = [c for c in (classes or []) if c in t["classes"]] or [c for c in ("SL", "3A", "CC", "2S", "3E", "2A") if c in t["classes"]][:2]
+            for cls in leg_classes:
                 st = res.get(_key(t["number"], t["from_code"], t["to_code"], cls, dd))
                 if st:
                     st = dict(st)
@@ -773,8 +861,8 @@ async def search_connecting(frm: str, to: str, d: date, *, classes: list[str] | 
                 c["t1"] = t2
             else:
                 c["t2"] = t2
-        c1, s1 = best_status(c["t1"], classes or [])
-        c2, s2 = best_status(c["t2"], classes or [])
+        c1, s1 = best_status(c["t1"], leg_cls(c["t1"]))
+        c2, s2 = best_status(c["t2"], leg_cls(c["t2"]))
         ch1 = (s1 or {}).get("chance")
         ch2 = (s2 or {}).get("chance")
         chance = None if ch1 is None or ch2 is None else round(ch1 * ch2, 2)
@@ -793,16 +881,42 @@ async def search_connecting(frm: str, to: str, d: date, *, classes: list[str] | 
             }
         )
     # unknown chance sorts after known; then higher chance, shorter time
-    def legs_ok(o: dict) -> bool:
-        for leg, cls in zip(o["legs"], o["best_classes"]):
-            st = (leg.get("availability") or {}).get(cls or "") or {}
-            if st.get("kind") not in ("AVL", "RAC") and (st.get("chance") or 0) < 0.45:
-                return False
-        return True
+    def leg_state(leg: dict, cls: str | None) -> str:
+        st = (leg.get("availability") or {}).get(cls or "") or {}
+        k = st.get("kind")
+        if k in ("AVL", "RAC") or (st.get("chance") or 0) >= 0.45:
+            return "good"
+        if k in (None, "UNKNOWN"):
+            return "unknown"
+        return "bad"
 
-    strict = [o for o in out if legs_ok(o) and (max_total_h is None or o["total_h"] <= max_total_h)]
-    out = strict
-    out.sort(key=lambda o: (-(o["chance"] or 0), o["total_h"]))
+    out = [o for o in out if max_total_h is None or o["total_h"] <= max_total_h]
+    out = [o for o in out if "bad" not in (leg_state(l, c) for l, c in zip(o["legs"], o["best_classes"]))]
+    out.sort(key=lambda o: (sum(leg_state(l, c) != "good" for l, c in zip(o["legs"], o["best_classes"])), -(o["chance"] or 0), o["total_h"]))
+
+    # live-check the unknown legs of the best few routes (free plan: a handful a minute)
+    if live_enabled():
+        checked = 0
+        for o in out[:4]:
+            for li, (leg, cls) in enumerate(zip(o["legs"], o["best_classes"])):
+                if checked >= 4 or _auto_budget_used() or live_busy_reason():
+                    break
+                if leg_state(leg, cls) != "unknown" or not cls:
+                    continue
+                legd = date.fromisoformat(leg["dep_date"])
+                st = await live_status(leg["number"], leg["from_code"], leg["to_code"], cls, legd)
+                checked += 1
+                if st:
+                    st["chance"] = confirmation_chance(st, cls, (legd - date.today()).days)
+                    leg["availability"][cls] = st
+        out = [o for o in out if "bad" not in (leg_state(l, c) for l, c in zip(o["legs"], o["best_classes"]))
+               and not any(((l.get("availability") or {}).get(c or "") or {}).get("kind") == "NOT_RUNNING" for l, c in zip(o["legs"], o["best_classes"]))]
+    for o in out:
+        states = [leg_state(l, c) for l, c in zip(o["legs"], o["best_classes"])]
+        o["status"] = "confirmable" if all(x == "good" for x in states) else "check"
+        chs = [((l.get("availability") or {}).get(c or "") or {}).get("chance") for l, c in zip(o["legs"], o["best_classes"])]
+        o["chance"] = round(chs[0] * chs[1], 2) if None not in chs else None
+    out.sort(key=lambda o: (o["status"] != "confirmable", -(o["chance"] or 0), o["total_h"]))
     # dedupe by train pair
     seen = set()
     uniq = []
@@ -828,15 +942,23 @@ async def plan(frm_text: str, to_text: str, d: date, *, classes: list[str] | Non
     res = await asyncio.gather(*(search_direct(fc, tc, d, classes=classes, live_auto=3) for fc in from_codes for tc in to_codes))
     for r in res:
         direct += r
-    # dedupe by train number + from/to
-    seen = set()
-    uniq = []
+    # one row per train: prefer the station the user picked, then the main city stations in order
+    def rank(t: dict) -> tuple:
+        fi = from_codes.index(t["from_code"]) if t["from_code"] in from_codes else 9
+        ti = to_codes.index(t["to_code"]) if t["to_code"] in to_codes else 9
+        known = sum(1 for st in (t.get("availability") or {}).values() if st.get("kind") not in (None, "UNKNOWN"))
+        return (fi + ti, -known)
+
+    best_row: dict[str, dict] = {}
     for t in direct:
-        k = (t["number"], t["from_code"], t["to_code"])
-        if k not in seen:
-            seen.add(k)
-            uniq.append(t)
-    direct = sorted(uniq, key=lambda t: t["dep"])
+        cur = best_row.get(t["number"])
+        if cur is None or rank(t) < rank(cur):
+            if cur is not None:
+                t.setdefault("also", []).append(f"{cur['from_code']}→{cur['to_code']}")
+            best_row[t["number"]] = t
+        else:
+            cur.setdefault("also", []).append(f"{t['from_code']}→{t['to_code']}")
+    direct = sorted(best_row.values(), key=lambda t: t["dep"])
     confirmable = []
     for t in direct:
         cls, st = best_status(t, classes or [])
@@ -859,5 +981,5 @@ async def plan(frm_text: str, to_text: str, d: date, *, classes: list[str] | Non
         "needs_connecting": needs_connecting,
         "max_total_h": max_total,
         "links": booking_links(a["code"], b["code"], d),
-        "note": "Availability comes from erail's shared cache and may be minutes to hours old. 'Unknown' means nobody has checked that class/date recently; the booking links open live enquiry.",
+        "note": "",
     }

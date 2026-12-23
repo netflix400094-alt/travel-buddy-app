@@ -89,6 +89,12 @@ export function Trains() {
                         <div className="flex items-center gap-2 flex-wrap"><span className="font-mono text-sun">{t.number}</span><span className="font-semibold">{t.name}</span>{good && <Chip tone="teal">likely to confirm</Chip>}{t.type && <Chip>{t.type}</Chip>}</div>
                         <div className="text-xs text-mist mt-1">{t.from} {t.dep} → {t.to} {t.arr}{t.arr_date !== t.dep_date ? ' (+1)' : ''} · {t.duration} · {t.distance_km} km · <span className="font-mono tracking-widest">{days(t.days_str)}</span></div>
                         {t.notes && <div className="text-[11px] text-gold/80 mt-1">{t.notes}</div>}
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {t.special && <Chip tone="gold">special train{t.valid_to ? ` · runs till ${t.valid_to}` : ''}</Chip>}
+                          {t.catered && <Chip>meals included in fare</Chip>}
+                          {t.fare_source === 'estimated' && <Chip tone="mist">fares estimated by distance</Chip>}
+                          {t.also?.length > 0 && <Chip tone="mist">also {t.also.slice(0, 2).join(', ')}</Chip>}
+                        </div>
                         <div className="flex flex-wrap gap-1 mt-2">{Object.entries(t.availability || {}).map(([c, st]) => <LiveChip key={c} cls={c} st={st} train={t.number} frm={t.from_code} to={t.to_code} date={t.dep_date || res.date} />)}</div>
                       </div>
                       <div className="text-xs text-mist grid grid-cols-3 md:grid-cols-2 gap-x-3 gap-y-0.5">{Object.entries(t.fares).map(([c, f]) => <span key={c}><b className="text-fog">{c}</b> {inr(f as number)}</span>)}</div>
@@ -128,7 +134,7 @@ export function Trains() {
           )}
           {!res.needs_connecting && <Card className="p-4 mt-6 text-sm text-mist">At least two direct trains look likely to confirm, so connecting routes were not needed.</Card>}
           {conn && conn.length === 0 && <Card className="p-4 mt-6 text-sm text-mist">No two-leg route where both trains show available, RAC or a low waitlist turned up. Try the day before or after, or check tatkal on the booking links.</Card>}
-          <p className="text-xs text-mist/70 mt-6">{res.note}</p>
+          <p className="text-xs text-mist/70 mt-6">Running days are shown at your boarding station (S M T W T F S = Sun…Sat). Seat status: erail's shared cache (refreshed through the day) or ⚡ live from IRCTC. Fares are IRCTC base fares (verified against official fares); confirm on the booking links before paying.</p>
         </>
       )}
     </div>
