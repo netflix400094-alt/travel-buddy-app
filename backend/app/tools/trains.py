@@ -234,8 +234,9 @@ def parse_erail(text: str) -> list[dict]:
         if not bookable and len(f) > 62 and f[62]:
             listed = [x.split(":")[0] for x in f[62].split("|") if x]
             bookable = [c for c in CLASS_ORDER if c in listed and c in RESERVED]
-        if not bookable:  # brand-new trains with no class data: infer from the train type
-            nm = (f[1] + " " + (f[32] if len(f) > 32 else "")).lower()
+        nm = (f[1] + " " + (f[32] if len(f) > 32 else "")).lower()
+        local_train = "GN" in classes or bool(re.search(r"memu|demu|\bemu\b|passenger|\bpass\b|local|suburban", nm)) or f[0][:1] in ("5", "6")
+        if not bookable and not local_train:  # brand-new long-distance trains with no class data: infer from the type
             bookable = (["3A", "2A", "1A"] if "vande" in nm and ("sl" in nm.split() or "sleeper" in nm) else
                         ["CC", "EC"] if re.search(r"vande|shatabdi|tejas|gatimaan", nm) and "jan" not in nm else
                         ["CC", "2S"] if "jan shatabdi" in nm or "janshatabdi" in nm else
