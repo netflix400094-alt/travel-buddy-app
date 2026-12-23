@@ -1,12 +1,14 @@
 """Planning agents: itinerary architect and budget allocator."""
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from datetime import date, datetime, timedelta
 
 from .. import memory
 from ..tools import fares as fares_tool
+from ..tools import routing
 from ..tools import pricing as pricing_tool
 from ..tools import weather as weather_tool
 from ..tools.geo import bearing_deg, haversine_km
@@ -234,6 +236,19 @@ class ItineraryArchitect(Agent):
             p["_late"] = _late(p)
             if not p["_late"]:
                 p["_win"] = _daylight_cap(p, p["_win"], sunrise, sunset)
+            p["_rf"] = 1.3
+        far = [p for p in pool if p["_r"] > 12]
+
+        async def _road(p: dict) -> None:
+            try:
+                rd = await routing.drive(base[0], base[1], p["lat"], p["lon"], hilly=hill)
+                if rd and rd.get("km") and rd.get("source") == "osrm":
+                    p["_rf"] = round(min(3.0, max(1.3, rd["km"] / max(p["_r"], 1.0))), 2)
+            except Exception:  # noqa: BLE001 - routing is a refinement only
+                pass
+
+        if far:
+            await asyncio.gather(*[_road(p) for p in far[:20]])
         n_target = min(len(pool), int(round(days * 3.6)) + 1)
         chosen = pool[:n_target]
         leftover = pool[n_target:]
@@ -244,13 +259,13 @@ class ItineraryArchitect(Agent):
             gaps = [((chosen[(i + 1) % len(chosen)]["_bearing"] - chosen[i]["_bearing"]) % 360, i) for i in range(len(chosen))]
             _, cut = max(gaps)
             chosen = chosen[cut + 1 :] + chosen[: cut + 1]
-        total_load = sum(p["_hours"] + p["_r"] * 2 / speed for p in chosen) or 1
+        total_load = sum(p["_hours"] + p["_r"] * p["_rf"] / 1.3 * 2 / speed for p in chosen) or 1
         groups: list[list[dict]] = [[] for _ in range(days)]
         gi = 0
         acc = 0.0
         per = total_load / days
         for p in chosen:
-            load = p["_hours"] + p["_r"] * 2 / speed
+            load = p["_hours"] + p["_r"] * p["_rf"] / 1.3 * 2 / speed
             if acc + load > per * 1.15 and gi < days - 1 and groups[gi]:
                 gi += 1
                 acc = 0.0
@@ -312,6 +327,7 @@ class ItineraryArchitect(Agent):
         def simulate(items: list[dict], di: int) -> dict:
             t, end_limit = day_bounds(di)
             cur = base
+            cur_rf = 1.3
             plan: list[dict] = []
             km = 0.0
             lunch_done = False
@@ -330,7 +346,7 @@ class ItineraryArchitect(Agent):
                 if (start + timedelta(days=di)).weekday() in (p.get("_closed") or ()):
                     dropped.append(p)  # weekly holiday: the repair pass moves it to another day
                     continue
-                dist = haversine_km(cur[0], cur[1], p["lat"], p["lon"]) * 1.3
+                dist = haversine_km(cur[0], cur[1], p["lat"], p["lon"]) * max(p["_rf"], cur_rf)
                 if p.get("approx_location"):
                     dist = max(dist, 8.0)
                 tmin = dist / speed * 60 + 8
@@ -383,7 +399,7 @@ class ItineraryArchitect(Agent):
                     if start_at + shortest <= limit_p + 0.25:
                         stay_h = limit_p + 0.25 - start_at
                         leave = start_at + stay_h
-                back_h = haversine_km(p["lat"], p["lon"], base[0], base[1]) * 1.3 / speed
+                back_h = haversine_km(p["lat"], p["lon"], base[0], base[1]) * p["_rf"] / speed
                 if p["_r"] > 10 and leave + back_h > sunset + 0.5:
                     # far from base: be back by ~30 min after sunset (unlit ghat/forest roads on a rented scooty)
                     latest = sunset + 0.5 - back_h
@@ -394,7 +410,9 @@ class ItineraryArchitect(Agent):
                         t = t_before
                         dropped.append(p)
                         continue
-                if leave > limit_p + 0.25 or leave + back_h > max(limit_p, sunset) + 1.25:
+                # last day: be back at the stay (bags, checkout) before it is time to leave for the journey home
+                last_cap = (leave_win - 0.25) if (di == days - 1 and leave_win is not None) else 99.0
+                if leave > limit_p + 0.25 or leave + back_h > min(max(limit_p, sunset) + 1.25, last_cap):
                     t = t_before
                     dropped.append(p)
                     continue
@@ -435,7 +453,8 @@ class ItineraryArchitect(Agent):
                 km += dist
                 t = leave
                 cur = (p["lat"], p["lon"])
-            back = haversine_km(cur[0], cur[1], base[0], base[1]) * 1.3
+                cur_rf = p["_rf"]
+            back = haversine_km(cur[0], cur[1], base[0], base[1]) * cur_rf
             km += back
             t += back / speed
             late_pen = sum(1 for x, it_ in zip(done, [i for i in plan if i["kind"] == "place"]) if x.get("_late") and it_["_h"] + it_["hours"] < sunset - 2.5)
@@ -659,7 +678,7 @@ class ItineraryArchitect(Agent):
                 "snow": snow,
             }
         for p in pool:
-            for k in ("_bearing", "_hours", "_r", "_win", "_closed", "_late"):
+            for k in ("_bearing", "_hours", "_r", "_win", "_closed", "_late", "_rf"):
                 p.pop(k, None)
 
         it = {
