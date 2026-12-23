@@ -357,8 +357,15 @@ class ReviewAnalyst(Agent):
 
         closed += apply_activity_seasons(trip.get("places", []), trip["destination"], trip.get("travel_month"),
                                          region_key(trip["destination"], (trip.get("weather") or {}).get("elevation")))
-        for p in closed:
-            memory.add_tip(dest, f"{p['name']} is closed in {trip.get('travel_month')}: {p['closed_season']}", category="warning", source="holidify", score=4.0)
+        # month-specific: kept on this trip only (stored in the shared destination memory they leaked into other months' trips)
+        closure_tips = [{"category": "warning", "text": f"{p['name']} is closed in {trip.get('travel_month')}: {p['closed_season']}", "source": "holidify", "score": 4.0}
+                        for p in closed]
+        mon = (trip.get("travel_month") or "").lower()
+        stale = re.compile(r"^.{2,80}? is closed in (january|february|march|april|may|june|july|august|september|october|november|december)\b", re.I)
+
+        def fresh(t: dict) -> bool:
+            m_ = stale.match(t["text"])
+            return not (m_ and m_.group(1).lower() != mon)
         if closed:
             ctx.log(self.name, "Closed this season: " + ", ".join(p["name"] for p in closed), "warn")
         wv = trip.get("wikivoyage") or {}
@@ -427,7 +434,8 @@ class ReviewAnalyst(Agent):
                     t = {"text": t, "category": "general"}
                 if isinstance(t, dict) and t.get("text"):
                     memory.add_tip(dest, t["text"], category=t.get("category", "general"), source="llm", score=1.0)
-            pinned = [t["text"] for t in memory.tips_for(dest, limit=60) if t.get("source") == "holidify" and t["category"] in ("warning", "safety")][:3]
+            pinned = ([c["text"] for c in closure_tips] + [t["text"] for t in memory.tips_for(dest, limit=60)
+                                                           if t.get("source") == "holidify" and t["category"] in ("warning", "safety") and fresh(t)])[:3]
             ai_w = [str(w) for w in j.get("warnings", []) if not any(_similar(str(w), p_) for p_ in pinned)]
             trip["warnings"] = (pinned + ai_w)[:8]
             trip["vibe"] = j.get("vibe")
@@ -435,7 +443,7 @@ class ReviewAnalyst(Agent):
             ctx.log(self.name, f"LLM refined {len(j['places'])} places, {len(j.get('tips', []))} tips")
         else:
             ranked = sorted(memory.tips_for(dest, limit=60), key=lambda t: -t["score"])
-            trip["warnings"] = [t["text"] for t in ranked if t["category"] in ("warning", "safety") and not reviews_tool.is_junk(t["text"])][:6]
+            trip["warnings"] = ([c["text"] for c in closure_tips] + [t["text"] for t in ranked if t["category"] in ("warning", "safety") and not reviews_tool.is_junk(t["text"]) and fresh(t)])[:6]
             ctx.log(self.name, "Heuristic scoring (no LLM): ratings × popularity")
         kept: list[dict] = []
         for p in places:  # the model sometimes flags its own duplicates; names can differ only in spelling
@@ -453,7 +461,14 @@ class ReviewAnalyst(Agent):
                 p["hours"] = 2.0
         places.sort(key=lambda p: -(p.get("score") or 0))
         trip["places"] = places
-        trip["tips"] = [t for t in memory.tips_for(dest, limit=60) if not reviews_tool.is_junk(t["text"])][:40]
+        mem_tips = [t for t in memory.tips_for(dest, limit=60) if not reviews_tool.is_junk(t["text"]) and fresh(t)]
+        own = {c["text"] for c in closure_tips}
+        trip["tips"] = (closure_tips + [t for t in mem_tips if t["text"] not in own])[:40]
+        # the research screen shows these directly: no monsoon leech alerts on a January trip, no duplicates
+        from .advisory import clean_advice
+
+        trip["tips"] = closure_tips + [t for t in clean_advice(trip["tips"], trip) if t["text"] not in own]
+        trip["warnings"] = [w["text"] for w in clean_advice([{"text": w} for w in trip.get("warnings") or []], trip)]
         ctx.save()
         return {"tips": len(trip["tips"])}
 
