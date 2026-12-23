@@ -7,7 +7,7 @@ from .geo import haversine_km
 OSRM = "https://router.project-osrm.org"
 
 
-async def drive(lat1: float, lon1: float, lat2: float, lon2: float, *, steps: bool = False) -> dict:
+async def drive(lat1: float, lon1: float, lat2: float, lon2: float, *, steps: bool = False, hilly: bool = False) -> dict:
     """Return {'km', 'hours', 'source', 'geometry'?} for a car route between two points."""
     url = f"{OSRM}/route/v1/driving/{lon1},{lat1};{lon2},{lat2}"
     params = {"overview": "simplified" if steps else "false", "geometries": "geojson", "steps": "false"}
@@ -15,10 +15,13 @@ async def drive(lat1: float, lon1: float, lat2: float, lon2: float, *, steps: bo
     if j and j.get("routes"):
         r = j["routes"][0]
         km = r["distance"] / 1000
-        # OSRM demo server is optimistic for Indian roads; empirical correction ~ +25% time.
-        hours = r["duration"] / 3600 * 1.25
-        if km > 100:  # highways with towns, ghats and stops average ~48 km/h door to door
-            hours = max(hours, km / 48)
+        # OSRM demo server is optimistic for Indian roads: ~+25% on short/mixed or hill routes; long 4-lane highways
+        # (NH48 Bengaluru–Goa/Pune) lose less. Door-to-door averages: ~48 km/h up to 300 km, ~56 km/h by 600 km.
+        f = 1.25 if (hilly or km <= 150) else max(1.08, 1.25 - (km - 150) / 350 * 0.17)
+        hours = r["duration"] / 3600 * f
+        if km > 100:
+            floor_kmh = 48 if (hilly or km <= 300) else min(56, 48 + (km - 300) / 300 * 8)
+            hours = max(hours, km / floor_kmh)
         out = {"km": round(km, 1), "hours": round(hours, 2), "source": "osrm"}
         if steps and r.get("geometry"):
             out["geometry"] = r["geometry"]["coordinates"]

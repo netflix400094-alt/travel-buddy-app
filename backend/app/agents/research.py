@@ -102,6 +102,7 @@ def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, re
         if p.get("closed_season"):
             continue
         txt = f"{p['name']} {' '.join(p.get('tags') or [])}"
+        desc = (p.get("description") or "")[:400].lower()
         p.pop("season_note", None)
         if coast and SEA.search(p["name"]) and mi in MONSOON:
             p["closed_season"] = "Sea activities (water sports, boat and island trips) are suspended in the monsoon, roughly June to September."
@@ -117,7 +118,7 @@ def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, re
         elif RAFT.search(txt):
             if ("rishikesh" in name or region == "spiritual_river") and mi in {7, 8}:
                 p["closed_season"] = "River rafting is suspended in July and August when the river is in spate."
-            elif region == "hill_south" and "barapole" in txt.lower() and mi not in MONSOON:
+            elif "barapole" in (txt.lower() + " " + desc) and mi not in MONSOON:
                 p["closed_season"] = "Barapole white-water rafting runs only in the monsoon (about June to September)."
             elif mi in MONSOON:
                 p["season_note"] = "Monsoon flow: rafting may be stopped on heavy-rain days."
@@ -131,6 +132,59 @@ def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, re
             p["closed_rule"] = True
             closed.append(p)
     return closed
+
+
+_TIMEWORD = re.compile(r"\b(\d{1,2}(:\d{2})?\s*(am|pm)|morning|evening|afternoon|night|noon|sunrise|sunset|dawn|dusk|weekday|weekend|"
+                       r"january|february|march|april|may|june|july|august|september|october|november|december|"
+                       r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|monsoon|winter|summer|season|anytime|any time|day|daylight|full moon|low tide|high tide)\b", re.I)
+
+
+def clean_best_time(v) -> str | None:
+    """Keep only real timing advice ("Sunset (5:30 PM)"); drop scraped junk ("More Travel Agents") and trim essays."""
+    if not v:
+        return None
+    t = re.sub(r"\s+", " ", str(v)).strip()
+    if not _TIMEWORD.search(t):
+        return None
+    if len(t) > 90:
+        first = re.split(r"(?<=[.;])\s", t)[0]
+        t = first if len(first) <= 90 else t[:88].rsplit(" ", 1)[0] + "…"
+    return t
+
+
+_DINING = re.compile(r"\b(restaurant|cafe|café|dhaba|eatery|bistro|brewery|diner|kitchen|food court)\b", re.I)
+_NIGHT = re.compile(r"\b(night ?club|club|pub|bar|lounge|disco|casino)\b", re.I)
+
+
+def place_kind(p: dict) -> str | None:
+    """'dining' for restaurants (they belong in Food, not in sightseeing time), 'night' for clubs/pubs/casinos (after dinner only)."""
+    tags = {str(t).lower() for t in (p.get("tags") or [])}
+    name = p.get("name") or ""
+    fee = (p.get("entry_fee") or "").lower()
+    if "cost for two" in fee or tags & {"dining", "restaurant", "cafe", "food"} and not tags & {"culture", "market", "heritage"} or _DINING.search(name):
+        return "dining"
+    if tags & {"nightlife", "clubbing", "party", "casino", "pub"} and not tags & {"beach", "water", "market", "culture"} or _NIGHT.search(name):
+        return "night"
+    return None
+
+
+def finish_place(p: dict) -> dict:
+    """Post-scoring clean-up: real multi-day treks only, clean best-time text, dining/night kinds."""
+    p.pop("multi_day", None)
+    tr = (p.get("time_required") or "").lower()
+    blob = tr + " " + (p.get("description") or "")[:300].lower()
+    nums = [int(x) for x in re.findall(r"(\d+)\s*(?:-|to)?\s*(?:\d+\s*)?days?", blob)]
+    nums += [int(b) for _a, b in re.findall(r"(\d+)\s*(?:-|to)\s*(\d+)\s*days?", blob)]
+    long_trek = (nums and max(nums) >= 2) or re.search(r"multi[- ]day|overnight trek|night camp", blob)
+    if ("trek" in p["name"].lower() or "trek" in (p.get("tags") or [])) and long_trek and (p.get("km_from_center") or 99) > 8:
+        p["multi_day"] = True
+    p["best_time"] = clean_best_time(p.get("best_time"))
+    kind = place_kind(p)
+    if kind:
+        p["kind"] = kind
+    else:
+        p.pop("kind", None)
+    return p
 
 
 def _similar(a: str, b: str) -> bool:
@@ -344,10 +398,8 @@ class ReviewAnalyst(Agent):
             ranked = sorted(memory.tips_for(dest, limit=60), key=lambda t: -t["score"])
             trip["warnings"] = [t["text"] for t in ranked if t["category"] in ("warning", "safety") and not reviews_tool.is_junk(t["text"])][:6]
             ctx.log(self.name, "Heuristic scoring (no LLM): ratings × popularity")
-        for p in places:  # multi-day treks are experiences of their own, not stops in a day plan
-            tr = (p.get("time_required") or "").lower()
-            if ("trek" in p["name"].lower() or "trek" in (p.get("tags") or [])) and re.search(r"\d\s*(?:-|to)?\s*\d*\s*days?|multi[- ]day|overnight", tr + " " + (p.get("description") or "")[:300].lower()):
-                p["multi_day"] = True
+        for p in places:
+            finish_place(p)
         for p in places:  # a visit is 30 min to 4.5 h; only long treks get up to 6 h
             cap = 6.0 if "trek" in (p.get("tags") or []) else (3.0 if p.get("hours_src") == "ai" else 4.5)  # AI guesses run long
             try:

@@ -54,6 +54,64 @@ def _windows(timings: str | None) -> list[tuple[float, float]]:
     return out
 
 
+_MON = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+_MRANGE = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*(?:to|-|–|till)\s*(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*:?", re.I)
+
+
+def _windows_for(timings: str | None, month: int | None) -> list[tuple[float, float]]:
+    """Like _windows, but 'April to October: 10 AM - 7 PM November to March: 10 AM - 5:30 PM' keeps only this month's hours."""
+    if not timings or month is None:
+        return _windows(timings)
+    marks = list(_MRANGE.finditer(timings))
+    if len(marks) < 2:
+        return _windows(timings)
+    for i, m in enumerate(marks):
+        a, b = _MON.index(m.group(1).lower()[:3]), _MON.index(m.group(2).lower()[:3])
+        inside = a <= month <= b if a <= b else (month >= a or month <= b)
+        if inside:
+            seg = timings[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(timings)]
+            w = _windows(seg)
+            if w:
+                return w
+    return _windows(timings)
+
+
+_DOW = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
+def _closed_days(p: dict) -> set[int]:
+    """Weekly closures written in timings/notes: 'closed on Monday', 'Mondays closed', 'Closed: Tuesday'."""
+    txt = " ".join(str(p.get(k) or "") for k in ("timings", "why", "description"))[:900].lower()
+    out = set()
+    for m in re.finditer(r"closed\s*(?:on|:)?\s*(?:all\s+)?(mon|tue|wed|thu|fri|sat|sun)[a-z]*", txt):
+        out.add(_DOW[m.group(1)])
+    for m in re.finditer(r"(mon|tue|wed|thu|fri|sat|sun)[a-z]*s?\s*(?:\(|-|:)?\s*closed", txt):
+        out.add(_DOW[m.group(1)])
+    return out if len(out) < 7 else set()
+
+
+def _late(p: dict) -> bool:
+    """Sunset points, evening lakes and cruises belong at the end of the day."""
+    bt = (p.get("best_time") or "").lower()
+    tags = set(p.get("tags") or [])
+    if re.search(r"sunrise|morning", bt) and not re.search(r"sunset|evening", bt):
+        return False
+    return bool(re.search(r"sunset|evening|dusk", bt) or "sunset" in tags or re.search(r"cruise", p.get("name", ""), re.I))
+
+
+def _default_window(p: dict, sunrise: float, sunset: float) -> list[tuple[float, float]]:
+    """Typical opening hours when a listing gives none, so a coffee-estate tour isn't booked for 6 PM."""
+    n = (p.get("name") or "").lower()
+    tags = set(p.get("tags") or [])
+    if re.search(r"estate|plantation|factory|tour|museum|gallery|palace|fort|tomb|caves?\b|zoo|aquarium|park\b|garden", n) or tags & {"museum", "estate", "tour", "coffee", "tea", "garden"}:
+        return [(9.0, 17.5)]
+    if re.search(r"national park|sanctuary|safari|reserve", n) or "wildlife" in tags:
+        return [(6.5, 17.5)]
+    if re.search(r"falls|waterfall|peak|trek|view ?point|dam\b", n) or tags & {"waterfall", "trek"}:
+        return [(max(6.0, sunrise), sunset)]
+    return []
+
+
 def _open_close(timings: str | None) -> tuple[float | None, float | None]:
     w = _windows(timings)
     return (w[0][0], w[-1][1]) if w else (None, None)
@@ -72,6 +130,8 @@ def _fit_window(arrive: float, hours: float, windows: list[tuple[float, float]])
 
 def _evening_ok(p: dict) -> bool:
     tags = set(p.get("tags") or [])
+    if (p.get("_r") or 0) > 8:
+        return False  # after dark, stay close to base (unlit ghat/forest roads)
     if tags & {"trek", "waterfall", "wildlife", "viewpoint"} and not tags & {"water", "market"}:
         return False
     if not tags & {"water", "market", "culture", "sightseeing"}:
@@ -124,7 +184,10 @@ class ItineraryArchitect(Agent):
         arr_win = win.get("arrive_h")
         leave_win = win.get("leave_h")
 
-        pool = [p for p in trip["places"] if not p.get("closed_season") and not p.get("multi_day") and (p.get("score") or 0) >= 5.0]
+        pool = [p for p in trip["places"] if not p.get("closed_season") and not p.get("multi_day") and (p.get("score") or 0) >= 5.0 and not p.get("kind")]
+        dining = [p for p in trip["places"] if p.get("kind") == "dining" and not p.get("closed_season")]
+        nightlife = [p for p in trip["places"] if p.get("kind") == "night" and not p.get("closed_season")]
+        month_i = start.month - 1
         multi_day = [p for p in trip["places"] if p.get("multi_day")]
         big = re.compile(r"valley|lake|\btso\b|pass\b|\bla$|national park|sanctuary|trek|island|reserve|glacier|range|peak", re.I)
         compact = []
@@ -143,7 +206,13 @@ class ItineraryArchitect(Agent):
             p["_bearing"] = bearing_deg(base[0], base[1], p["lat"], p["lon"])
             p["_hours"] = float(p.get("hours") or 2.0)
             p["_r"] = haversine_km(base[0], base[1], p["lat"], p["lon"])
-            p["_win"] = _windows(p.get("timings"))
+            p["_win"] = _windows_for(p.get("timings"), month_i)
+            if not p["_win"] and re.search(r"cruise", p["name"], re.I):
+                p["_win"] = [(17.0, 20.5)]  # river cruises sail around sunset
+            if not p["_win"]:
+                p["_win"] = _default_window(p, sunrise, sunset)
+            p["_closed"] = _closed_days(p)
+            p["_late"] = _late(p)
         n_target = min(len(pool), int(round(days * 3.6)) + 1)
         chosen = pool[:n_target]
         leftover = pool[n_target:]
@@ -178,6 +247,12 @@ class ItineraryArchitect(Agent):
                 w = p["_win"]
                 closes = w[0][1] if w else 24
                 return closes if (closes <= 14.5 or ("trek" in p.get("tags", []) and p["_hours"] >= 3)) and len(w) <= 1 else None
+            late = [p for p in rem if p.get("_late") and early_key(p) is None]
+            if len(late) < len(rem):
+                for p in late:
+                    rem.remove(p)
+            else:
+                late = []
             early = [p for p in rem if early_key(p) is not None]
             if early:
                 first = min(early, key=lambda p: (early_key(p), -p["_hours"]))
@@ -187,6 +262,11 @@ class ItineraryArchitect(Agent):
             while rem:
                 nxt = min(rem, key=lambda p: haversine_km(cur[0], cur[1], p["lat"], p["lon"]))
                 rem.remove(nxt)
+                out.append(nxt)
+                cur = (nxt["lat"], nxt["lon"])
+            while late:
+                nxt = min(late, key=lambda p: haversine_km(cur[0], cur[1], p["lat"], p["lon"]))
+                late.remove(nxt)
                 out.append(nxt)
                 cur = (nxt["lat"], nxt["lon"])
             return out
@@ -214,6 +294,7 @@ class ItineraryArchitect(Agent):
             plan: list[dict] = []
             km = 0.0
             lunch_done = False
+            idle = 0.0
             dropped: list[dict] = []
             done: list[dict] = []
             queue = list(items)
@@ -225,6 +306,9 @@ class ItineraryArchitect(Agent):
                     deferred.sort(key=lambda p: min([o for o, c in p["_win"] if o >= t - 0.01] or [99]))
                     queue, deferred = deferred, []
                 p = queue.pop(0)
+                if (start + timedelta(days=di)).weekday() in (p.get("_closed") or ()):
+                    dropped.append(p)  # weekly holiday: the repair pass moves it to another day
+                    continue
                 dist = haversine_km(cur[0], cur[1], p["lat"], p["lon"]) * 1.3
                 if p.get("approx_location"):
                     dist = max(dist, 8.0)
@@ -237,6 +321,17 @@ class ItineraryArchitect(Agent):
                 if start_at - arrive > 1.0 and not late_pass:
                     deferred.append(p)  # don't idle for hours; try it after the others
                     continue
+                def late_target(sa: float) -> float:
+                    """Sunset spot as the day's last stop: time it to end around sunset (free time before)."""
+                    if not (p.get("_late") and not queue and not deferred and p["_r"] <= 15):
+                        return sa
+                    w_close = max([c for o, c in p["_win"]] or [24.0])
+                    target_end = min(sunset + 0.15, w_close)
+                    target_start = target_end - min(p["_hours"], 1.5)
+                    if target_start - sa >= 0.5 and target_start <= end_limit + (2.5 if _evening_ok(p) else 0):
+                        return target_start
+                    return sa
+                start_at = late_target(start_at)  # provisional, so lunch lands before a late stop
                 # lunch when the day crosses ~1 PM: between the previous stop and this one
                 lunch_item = None
                 t_before = t
@@ -250,6 +345,9 @@ class ItineraryArchitect(Agent):
                         t = t_before
                         dropped.append(p)
                         continue
+                real_start = _fit_window(t + tmin / 60, p["_hours"], p["_win"]) or start_at
+                start_at = late_target(real_start)
+                free_gap = max(0.0, start_at - (t + tmin / 60))  # waiting for a sunset slot or an opening time
                 stay_h = p["_hours"]
                 if p["_win"]:
                     close = next((c for o, c in p["_win"] if o <= start_at <= c), None)
@@ -265,6 +363,16 @@ class ItineraryArchitect(Agent):
                         stay_h = limit_p + 0.25 - start_at
                         leave = start_at + stay_h
                 back_h = haversine_km(p["lat"], p["lon"], base[0], base[1]) * 1.3 / speed
+                if p["_r"] > 10 and leave + back_h > sunset + 0.5:
+                    # far from base: be back by ~30 min after sunset (unlit ghat/forest roads on a rented scooty)
+                    latest = sunset + 0.5 - back_h
+                    if latest - start_at >= max(0.75, p["_hours"] * 0.6):
+                        stay_h = latest - start_at
+                        leave = latest
+                    else:
+                        t = t_before
+                        dropped.append(p)
+                        continue
                 if leave > limit_p + 0.25 or leave + back_h > max(limit_p, sunset) + 1.25:
                     t = t_before
                     dropped.append(p)
@@ -272,6 +380,11 @@ class ItineraryArchitect(Agent):
                 if lunch_item:
                     plan.append(lunch_item)
                     lunch_done = True
+                idle += free_gap
+                if free_gap >= 1.25:
+                    gap_at = start_at - free_gap
+                    plan.append({"kind": "note", "time": _fmt(gap_at), "_h": gap_at + 0.001, "title": "Free time",
+                                 "detail": (f"Rest, café or a stroll; head to {p['name']} for the sunset light." if p.get("_late") else f"Rest at your stay or a café; {p['name']} opens at {_fmt(start_at)}."), "hours": round(free_gap, 2)})
                 plan.append(
                     {
                         "kind": "place",
@@ -304,7 +417,9 @@ class ItineraryArchitect(Agent):
             back = haversine_km(cur[0], cur[1], base[0], base[1]) * 1.3
             km += back
             t += back / speed
-            return {"plan": plan, "km": km, "t": t, "dropped": dropped, "done": done, "lunch": lunch_done}
+            late_pen = sum(1 for x, it_ in zip(done, [i for i in plan if i["kind"] == "place"]) if x.get("_late") and it_["_h"] + it_["hours"] < sunset - 2.5)
+            idle += max(0.0, (sunset - 1.0 if di != days - 1 else 15.0) - t)
+            return {"plan": plan, "km": km, "t": t, "dropped": dropped, "done": done, "lunch": lunch_done, "late_pen": late_pen, "idle": idle}
 
         results = [simulate(nn_order(groups[di]), di) for di in range(days)]
 
@@ -328,7 +443,7 @@ class ItineraryArchitect(Agent):
             best = None
             for order in orders:
                 r = simulate(order, di)
-                if not r["dropped"] and (best is None or r["km"] < best["km"]):
+                if not r["dropped"] and (best is None or r["km"] + 25 * r["late_pen"] + 4 * r["idle"] < best["km"] + 25 * best["late_pen"] + 4 * best["idle"]):
                     best = r
             return best
 
@@ -355,6 +470,19 @@ class ItineraryArchitect(Agent):
                         break
             if not placed:
                 optional.append(p)
+        # idle afternoons (day ends before ~3:30 PM): add decent leftovers that fit without dropping anything
+        spare_pool = [p for p in pool if id(p) not in {id(x) for r in results for x in r["done"]} and (p.get("score") or 0) >= 5.0]
+        for di in range(days):
+            if di == days - 1 or (di == 0 and acclimatise):
+                continue
+            for p in sorted(spare_pool, key=lambda p: (centroid_dist(di, p), -(p.get("score") or 0))):
+                if results[di]["idle"] < 1.25:
+                    break
+                if id(p) in {id(x) for r in results for x in r["done"]}:
+                    continue
+                r = best_insert(di, results[di]["done"], p)
+                if r is not None:
+                    results[di] = r
         scheduled = {id(x) for r in results for x in r["done"]}
         seen_ids: set[int] = set()
         opt2 = []
@@ -386,13 +514,17 @@ class ItineraryArchitect(Agent):
             else:
                 out_h = leave_win if leave_win is not None else max(t, 14.0)
                 if out_h >= 15.5:
-                    plan.append({"kind": "note", "time": _fmt(11.0), "_h": 11.0, "title": "Check out", "detail": "Most stays hold luggage until evening; ask at check-in.", "hours": 0})
+                    first_out = min([x["_h"] for x in plan if x["kind"] == "place"] + [11.0])
+                    co = max(t0 - 0.75, min(11.0, first_out - 0.15))
+                    plan.append({"kind": "note", "time": _fmt(co), "_h": co, "title": "Check out, leave bags at the desk", "detail": "Most stays hold luggage until evening; ask at check-in.", "hours": 0})
                     plan.append({"kind": "note", "time": _fmt(out_h), "_h": out_h, "title": "Leave for the return journey", "detail": "Pick up your bags and head out; see Transport for the exact connection."})
                 else:
                     plan.append({"kind": "note", "time": _fmt(out_h), "_h": out_h, "title": "Check out & head back", "detail": "Leave buffer for the return journey; see Transport for timings."})
             if is_first:
                 a_h = arr_win if arr_win is not None else max(sunrise, min(t0, normal_start + 1.0) - 2.5)
-                plan.insert(0, {"kind": "note", "time": _fmt(a_h), "_h": a_h - 0.01, "title": "Arrive & check in", "detail": "Freshen up, pick up the rental, then head out."})
+                early_arr = a_h < 11.5
+                plan.insert(0, {"kind": "note", "time": _fmt(a_h), "_h": a_h - 0.01, "title": "Arrive" + (", drop bags & freshen up" if early_arr else " & check in"),
+                                "detail": ("Check-in is usually 12 PM; ask for early check-in or use the stay's washroom, leave bags, pick up the rental and head out." if early_arr else "Check in, pick up the rental, then head out.")})
                 if acclimatise:
                     plan.append({"kind": "note", "time": _fmt(a_h + 1.0), "_h": a_h + 1.0, "title": "Acclimatise: rest today",
                                  "detail": f"You are at about {int(elevation)} m. Rest, drink plenty of water, no alcohol, and only a short gentle walk. Altitude sickness is the biggest risk here."})
@@ -414,6 +546,40 @@ class ItineraryArchitect(Agent):
                     "weather": wxd,
                 }
             )
+        # restaurants become dinner ideas, clubs/pubs an after-dinner option (never daytime stops)
+        def _near_day(p: dict, allowed: list[int]) -> int | None:
+            if not allowed:
+                return None
+            if not p.get("lat"):
+                return allowed[0]
+            return min(allowed, key=lambda di: centroid_dist(di, dict(p, _r=haversine_km(base[0], base[1], p["lat"], p["lon"]))))
+        nights_ok = [di for di in range(days) if di != days - 1 or (leave_win or 0) >= 23.5]
+        used_dinner: set[int] = set()
+        for p in sorted(dining, key=lambda p: -(p.get("score") or 0))[:days]:
+            di = _near_day(p, [x for x in range(days) if x not in used_dinner and (x != days - 1)])
+            if di is None:
+                break
+            used_dinner.add(di)
+            for it_ in itinerary_days[di]["items"]:
+                if it_["kind"] == "meal" and it_["title"] == "Dinner":
+                    cost = re.search(r"cost for two[^\d]*([\d,]+)", (p.get("entry_fee") or ""), re.I)
+                    it_["title"] = f"Dinner at {p['name']}"
+                    it_["detail"] = (p.get("why") or "Well reviewed")[:120] + (f" · about ₹{cost.group(1)} for two" if cost else "")
+                    it_["place"] = {"name": p["name"], "lat": p.get("lat"), "lon": p.get("lon"), "url": p.get("url")}
+        used_night: set[int] = set()
+        for p in sorted(nightlife, key=lambda p: -(p.get("score") or 0)):
+            di = _near_day(p, [x for x in nights_ok if x not in used_night])
+            if di is None:
+                break
+            used_night.add(di)
+            items = itinerary_days[di]["items"]
+            din = next((i for i in items if i["kind"] == "meal" and i["title"].startswith("Dinner")), None)
+            w = _windows(p.get("timings"))
+            go = max(21.0, (w[0][0] if w else 21.0))
+            items.append({"kind": "night", "time": _fmt(go), "title": f"Night out (optional): {p['name']}",
+                          "detail": ((p.get("why") or "")[:110] + (f" · open {p['timings']}" if p.get("timings") else "")).strip(" ·")
+                          + " · Book a cab back; don't ride after drinks.", "hours": 2.0, "tags": p.get("tags", []), "image": p.get("image"),
+                          "lat": p.get("lat"), "lon": p.get("lon"), "url": p.get("url"), "optional": True})
         # rainy-day plan B: swap exposed stops for covered ones when rain is likely
         used = {i["title"] for dd in itinerary_days for i in dd["items"] if i["kind"] == "place"}
         OUT = {"viewpoint", "water", "trek", "nature", "beach", "adventure", "wildlife"}
@@ -436,7 +602,7 @@ class ItineraryArchitect(Agent):
                 "snow": snow,
             }
         for p in pool:
-            for k in ("_bearing", "_hours", "_r", "_win"):
+            for k in ("_bearing", "_hours", "_r", "_win", "_closed", "_late"):
                 p.pop(k, None)
 
         it = {
