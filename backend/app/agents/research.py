@@ -83,6 +83,15 @@ SNOW = re.compile(r"\bsnow|\bski|solang|gulmarg|auli|kufri|rohtang|sissu|sela", 
 FALLS = re.compile(r"\bfalls?\b|waterfall|jog\b|abbey|irupu|chelavara|meenmutty|soochipara", re.I)
 
 
+_MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+HIGH_SEASON = [
+    (re.compile(r"rohtang", re.I), range(5, 11)),
+    (re.compile(r"bhrigu lake|hampta|dass?h?aur lake|chandra ?ta?al|suraj ?tal|baralacha|kunzum|sach pass|beas kund|gaumukh|valley of flowers", re.I), range(6, 11)),
+    (re.compile(r"zoji ?la", re.I), range(5, 12)),
+    (re.compile(r"hemkund|kedarnath|badrinath|gangotri|yamunotri", re.I), range(5, 11)),
+]
+
+
 def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, region: str) -> list[dict]:
     """Rules everyone local knows but listings forget. Hard closures skip the place; soft ones add a note.
 
@@ -104,7 +113,11 @@ def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, re
         txt = f"{p['name']} {' '.join(p.get('tags') or [])}"
         desc = (p.get("description") or "")[:400].lower()
         p.pop("season_note", None)
-        if coast and SEA.search(p["name"]) and mi in MONSOON:
+        hs = next((ms for rx, ms in HIGH_SEASON if rx.search(p["name"])), None)
+        if hs is not None and mi not in hs:
+            p["closed_season"] = (f"{p['name']} is snowbound and closed to visitors in {_MONTH_NAMES[mi - 1]} "
+                                  f"(open roughly {_MONTH_NAMES[hs[0] - 1]} to {_MONTH_NAMES[hs[-1] - 1]}).")
+        elif coast and SEA.search(p["name"]) and mi in MONSOON:
             p["closed_season"] = "Sea activities (water sports, boat and island trips) are suspended in the monsoon, roughly June to September."
         elif coast and re.search(r"beach", p["name"], re.I) and mi in MONSOON:
             p["season_note"] = "Monsoon: rough sea, red flags and no water sports; enjoy the beach from the sand."
@@ -163,7 +176,8 @@ def place_kind(p: dict) -> str | None:
     fee = (p.get("entry_fee") or "").lower()
     if "cost for two" in fee or tags & {"dining", "restaurant", "cafe", "food"} and not tags & {"culture", "market", "heritage"} or _DINING.search(name):
         return "dining"
-    if tags & {"nightlife", "clubbing", "party", "casino", "pub"} and not tags & {"beach", "water", "market", "culture"} or _NIGHT.search(name):
+    streety = re.search(r"\b(road|street|market|bazaar|mall|square|promenade)\b", name, re.I)
+    if tags & {"nightlife", "clubbing", "party", "casino", "pub"} and not tags & {"beach", "water", "market", "culture", "shopping"} and not streety or _NIGHT.search(name):
         return "night"
     return None
 
@@ -185,6 +199,24 @@ def finish_place(p: dict) -> dict:
     else:
         p.pop("kind", None)
     return p
+
+
+_NAME_FILLER = re.compile(r"\b(the|shri|sri|shree|devi|mata|maa|temple|mandir|falls?|waterfalls?|lake|beach|fort|palace|museum|park|garden|"
+                          r"point|view ?point|peak|valley|hill|hills|church|basilica|mosque|masjid|dargah|monastery|gompa|road|market)\b", re.I)
+
+
+def same_place(a: str, b: str) -> bool:
+    """'Hadimba Temple' / 'Hidimba Temple' / 'Hadimba Devi Temple' are one place."""
+    from difflib import SequenceMatcher
+
+    def core(x: str) -> str:
+        x = re.sub(r"\s*[,(].*$", "", x.lower())
+        return re.sub(r"[^a-z]", "", _NAME_FILLER.sub(" ", x))
+
+    ca, cb = core(a), core(b)
+    if len(ca) < 4 or len(cb) < 4:
+        return a.strip().lower() == b.strip().lower()
+    return ca == cb or SequenceMatcher(None, ca, cb).ratio() >= 0.84
 
 
 def _similar(a: str, b: str) -> bool:
@@ -246,16 +278,21 @@ class DestinationScout(Agent):
             for m in re.finditer(r"\b([A-Z][a-zA-Z']+(?:\s+[A-Z][a-zA-Z']+){0,3}\s+(?:Falls|Lake|Dam|Peak|Fort|Temple|Palace|Beach|Caves?|Sanctuary|Hills?|Point|Park|Museum|Island|Garden|Viewpoint))\b", see):
                 if m.group(1) not in names:
                     names.append(m.group(1))
-            if len(names) < 6:
-                j = await self.ask(
-                    "You are an Indian travel expert.",
-                    f"List the 14 best tourist attractions in {dest_name}, {d.get('state','India')} as JSON {{\"places\":[{{\"name\":...,\"why\":...,\"hours\":2}}]}}",
-                    tier="fast",
-                )
-                for p in (j or {}).get("places", []):
-                    if p.get("name") and p["name"] not in names:
-                        names.append(p["name"])
-            lst = [{"name": n, "url": None, "position": i + 1} for i, n in enumerate(names[:16])]
+            # Wikivoyage's regex picks obscure names (and misses "Old Manali", "Solang Valley"): the model's
+            # most-visited list goes first, Wikivoyage fills in after it
+            j = await self.ask(
+                "You are an Indian travel expert. Use the commonly used English names of places.",
+                f"List the 16 most-visited tourist attractions in and around {dest_name}, {d.get('state','India')} (within 60 km), most popular first, "
+                f"as JSON {{\"places\":[{{\"name\":...,\"why\":...,\"hours\":2}}]}}. One entry per place: no spelling variants of the same place.",
+                tier="fast",
+            )
+            llm_names = [str(p["name"]) for p in (j or {}).get("places", []) if isinstance(p, dict) and p.get("name")]
+            names = llm_names + [n_ for n_ in names if n_ not in llm_names]
+            uniq: list[str] = []
+            for n_ in names:
+                if not any(same_place(n_, u) for u in uniq):
+                    uniq.append(n_)
+            lst = [{"name": n, "url": None, "position": i + 1} for i, n in enumerate(uniq[:18])]
         enriched = await places_tool.enrich_places(dest_name, d["lat"], d["lon"], lst, limit=18)
         for p in enriched:
             p["tags"] = tags_for(p["name"], p.get("description", ""))
@@ -400,6 +437,12 @@ class ReviewAnalyst(Agent):
             ranked = sorted(memory.tips_for(dest, limit=60), key=lambda t: -t["score"])
             trip["warnings"] = [t["text"] for t in ranked if t["category"] in ("warning", "safety") and not reviews_tool.is_junk(t["text"])][:6]
             ctx.log(self.name, "Heuristic scoring (no LLM): ratings × popularity")
+        kept: list[dict] = []
+        for p in places:  # the model sometimes flags its own duplicates; names can differ only in spelling
+            if "duplicate" in (p.get("tags") or []) or any(same_place(p["name"], k["name"]) for k in kept):
+                continue
+            kept.append(p)
+        places[:] = kept
         for p in places:
             finish_place(p)
         for p in places:  # a visit is 30 min to 4.5 h; only long treks get up to 6 h

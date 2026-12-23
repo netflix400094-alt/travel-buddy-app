@@ -504,6 +504,36 @@ class ItineraryArchitect(Agent):
                 r = best_insert(di, results[di]["done"], p)
                 if r is not None:
                     results[di] = r
+        # rebalance: near-town places (Mall Road, a temple 2 km away) fit any day. Move them from the last day
+        # (which also has checkout) or from packed days into days that would otherwise end with a free afternoon.
+        for di in range(days):
+            if di == days - 1 or (di == 0 and acclimatise):
+                continue
+            for _ in range(4):
+                if results[di]["idle"] < 2.0:
+                    break
+                moved = False
+                donors = sorted((d_ for d_ in range(days) if d_ != di and len(results[d_]["done"]) >= 2),
+                                key=lambda d_: (0 if d_ == days - 1 else 1, results[d_]["idle"]))
+                for dj in donors:
+                    if dj != days - 1 and results[dj]["idle"] >= results[di]["idle"] - 1.5:
+                        continue
+                    for p in sorted(results[dj]["done"], key=lambda x: x["_r"]):
+                        if p["_r"] > 6:
+                            continue
+                        r_new = best_insert(di, results[di]["done"], p)
+                        if r_new is None:
+                            continue
+                        r_old = simulate(nn_order([x for x in results[dj]["done"] if x is not p]), dj)
+                        if r_old["dropped"] or (dj != days - 1 and r_old["idle"] > results[di]["idle"] - 0.5):
+                            continue  # only moves that even the days out, not ones that just shift the gap
+                        results[di], results[dj] = r_new, r_old
+                        moved = True
+                        break
+                    if moved:
+                        break
+                if not moved:
+                    break
         scheduled = {id(x) for r in results for x in r["done"]}
         seen_ids: set[int] = set()
         opt2 = []

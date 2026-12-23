@@ -51,6 +51,24 @@ def _strip(html: str) -> str:
     return " ".join(unescape(t).split())
 
 
+_HOLI_BLOCKED_UNTIL = 0.0
+
+
+async def holidify_html(url: str, *, ttl: int, marker: str | None = None) -> str | None:
+    """Direct fetch only. Holidify blocks many cloud IPs; once it refuses us, stop asking for 30 min
+    (the Wikivoyage/LLM fallback takes over) instead of waiting on every page."""
+    import time as _t
+    global _HOLI_BLOCKED_UNTIL
+    if _t.time() < _HOLI_BLOCKED_UNTIL:
+        return None
+    r = await http.request("GET", url, ttl=ttl, retries=0, timeout=15)
+    if r is not None and r.status_code == 200 and len(r.text) > 20000 and (marker is None or marker in r.text):
+        return r.text
+    if r is None or r.status_code in (403, 429, 503) or (r.status_code == 200 and len(r.text) < 20000):
+        _HOLI_BLOCKED_UNTIL = _t.time() + 1800
+    return None
+
+
 async def holidify_list(destination: str, state: str | None = None) -> list[dict]:
     """Ordered list of attractions for a destination from Holidify. Empty list if nothing found."""
     raw = re.sub(r"[^a-z0-9]+", "-", destination.lower().strip()).strip("-")
@@ -61,9 +79,9 @@ async def holidify_list(destination: str, state: str | None = None) -> list[dict
     used = None
     for slug in candidates:
         url = f"https://www.holidify.com/places/{slug}/sightseeing-and-things-to-do.html"
-        r = await http.request("GET", url, ttl=3 * 86400)
-        if r is not None and r.status_code == 200 and "itemListElement" in r.text:
-            html, used = r.text, url
+        txt = await holidify_html(url, ttl=3 * 86400, marker="itemListElement")
+        if txt:
+            html, used = txt, url
             break
     if html is None:
         # find the right slug through web search
@@ -72,9 +90,9 @@ async def holidify_list(destination: str, state: str | None = None) -> list[dict
             m = re.search(r"holidify\.com/places/([a-z0-9-]+)/sightseeing-and-things-to-do", h["url"])
             if m:
                 url = f"https://www.holidify.com/places/{m.group(1)}/sightseeing-and-things-to-do.html"
-                r = await http.request("GET", url, ttl=3 * 86400)
-                if r is not None and r.status_code == 200 and "itemListElement" in r.text:
-                    html, used = r.text, url
+                txt = await holidify_html(url, ttl=3 * 86400, marker="itemListElement")
+                if txt:
+                    html, used = txt, url
                     break
     if html is None:
         return []
@@ -92,7 +110,7 @@ async def holidify_list(destination: str, state: str | None = None) -> list[dict
 
 async def holidify_must_know(base_url: str) -> list[dict]:
     """'Must Know Before You Travel to X' bullets from a Holidify destination page."""
-    html = await http.get_text(base_url, ttl=7 * 86400)
+    html = await holidify_html(base_url, ttl=7 * 86400)
     if not html:
         return []
     i = html.find("Know Before You Travel")
@@ -120,7 +138,7 @@ def holidify_base(places: list[dict], destination: str) -> str:
 
 
 async def holidify_detail(url: str) -> dict:
-    html = await http.get_text(url, ttl=7 * 86400)
+    html = await holidify_html(url, ttl=7 * 86400)
     if not html:
         return {}
     d: dict = {"url": url}
