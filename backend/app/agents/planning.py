@@ -112,6 +112,25 @@ def _default_window(p: dict, sunrise: float, sunset: float) -> list[tuple[float,
     return []
 
 
+_OUT_NAME = re.compile(r"falls|waterfall|peak|trek|valley|\bski|snow|glacier|\bpass\b|meadow|forest|view ?point|\bdam\b|rafting|paraglid|zip ?line|tunnel|safari|national park|sanctuary|camp\b", re.I)
+_CITY_NAME = re.compile(r"beach|promenade|market|mall|street|bazaar|road\b|square|ghat\b|church|basilica|cathedral|mosque|masjid", re.I)
+
+
+def _daylight_cap(p: dict, win: list[tuple[float, float]], sunrise: float, sunset: float) -> list[tuple[float, float]]:
+    """Snow slopes, valleys, falls and forest temples are day-only whatever the listing says ('Open 24 hours')."""
+    n = p.get("name") or ""
+    tags = set(p.get("tags") or [])
+    if tags & {"beach", "market", "nightlife", "shopping", "promenade"} or _CITY_NAME.search(n):
+        return win
+    outdoor = bool(_OUT_NAME.search(n) or tags & {"waterfall", "trek", "adventure", "snow", "wildlife", "forest"})
+    allday = win == [(0.0, 24.0)]
+    if not outdoor and not allday:
+        return win
+    cap = sunset + (0.25 if outdoor else 0.75)
+    base = [(6.0, 24.0)] if allday else (win or [(max(6.0, sunrise), cap)])
+    return [(o, min(c, cap)) for o, c in base if min(c, cap) - o >= 0.75]
+
+
 def _open_close(timings: str | None) -> tuple[float | None, float | None]:
     w = _windows(timings)
     return (w[0][0], w[-1][1]) if w else (None, None)
@@ -213,6 +232,8 @@ class ItineraryArchitect(Agent):
                 p["_win"] = _default_window(p, sunrise, sunset)
             p["_closed"] = _closed_days(p)
             p["_late"] = _late(p)
+            if not p["_late"]:
+                p["_win"] = _daylight_cap(p, p["_win"], sunrise, sunset)
         n_target = min(len(pool), int(round(days * 3.6)) + 1)
         chosen = pool[:n_target]
         leftover = pool[n_target:]
@@ -509,6 +530,9 @@ class ItineraryArchitect(Agent):
                 lt = min(max(t, 13.0), 15.0)
                 plan.append({"kind": "meal", "time": _fmt(lt), "_h": lt, "title": "Lunch", "detail": "Near your last stop or back at base", "hours": 0.75})
                 t = max(t, lt + 0.75)
+            if not is_last and t < 16.0 and any(x["kind"] == "place" for x in plan):
+                plan.append({"kind": "note", "time": _fmt(t + 0.25), "_h": t + 0.25, "title": "Free afternoon",
+                             "detail": "Nothing booked: rest, café-hop or stroll the market — or add a nearby spot from the Places list.", "hours": 0})
             if not is_last:
                 plan.append({"kind": "meal", "time": _fmt(max(t + 0.5, 19.5)), "_h": max(t + 0.5, 19.5), "title": "Dinner", "detail": "Try the local speciality tonight (see Food)", "hours": 1.0})
             else:
@@ -517,6 +541,9 @@ class ItineraryArchitect(Agent):
                     first_out = min([x["_h"] for x in plan if x["kind"] == "place"] + [11.0])
                     co = max(t0 - 0.75, min(11.0, first_out - 0.15))
                     plan.append({"kind": "note", "time": _fmt(co), "_h": co, "title": "Check out, leave bags at the desk", "detail": "Most stays hold luggage until evening; ask at check-in.", "hours": 0})
+                    if out_h >= 20.0 and t <= out_h - 1.5:
+                        dn = max(t + 0.5, min(19.5, out_h - 1.25))
+                        plan.append({"kind": "meal", "time": _fmt(dn), "_h": dn, "title": "Dinner", "detail": "Early dinner before you head out (see Food)", "hours": 1.0})
                     plan.append({"kind": "note", "time": _fmt(out_h), "_h": out_h, "title": "Leave for the return journey", "detail": "Pick up your bags and head out; see Transport for the exact connection."})
                 else:
                     plan.append({"kind": "note", "time": _fmt(out_h), "_h": out_h, "title": "Check out & head back", "detail": "Leave buffer for the return journey; see Transport for timings."})

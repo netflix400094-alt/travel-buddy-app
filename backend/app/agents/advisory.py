@@ -17,6 +17,175 @@ GENERIC_WARNINGS = [
 ]
 
 
+_MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+_SEASONS = {"monsoon": {6, 7, 8, 9}, "rainy season": {6, 7, 8, 9}, "rains": {6, 7, 8, 9}, "winter": {11, 12, 1, 2},
+            "summer": {3, 4, 5}, "post-monsoon": {10, 11}, "pre-monsoon": {4, 5}}
+_MON_RE = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+
+
+def _months_in(text: str) -> set[int]:
+    """Months a tip is about: ranges ('June to September', 'Nov–Feb'), single months and season words."""
+    t = text.lower()
+    out: set[int] = set()
+    for m in re.finditer(_MON_RE + r"\.?\s*(?:to|-|–|till|until|and)\s*" + _MON_RE, t):
+        a = [x[:3] for x in _MONTHS].index(m.group(1)) + 1
+        b = [x[:3] for x in _MONTHS].index(m.group(2)) + 1
+        k = a
+        while True:
+            out.add(k)
+            if k == b:
+                break
+            k = k % 12 + 1
+        t = t.replace(m.group(0), " ")
+    for m in re.finditer(r"\b" + _MON_RE + r"\b", t):
+        w = m.group(0)
+        if w in ("may", "mar") and not re.search(r"\b(in|during|of|from|by|until|till|early|late|mid)\s+" + w + r"\b", t):
+            continue  # "may be closed", "mar" — not a month
+        out.add([x[:3] for x in _MONTHS].index(m.group(1)) + 1)
+    for word, ms in _SEASONS.items():
+        if re.search(r"\b" + re.escape(word) + r"\b", t) and not re.search(r"(avoid|unlike|except|outside)\s+(the\s+)?" + re.escape(word), t):
+            out |= ms
+    return out
+
+
+_ANECDOTE = re.compile(r"\b(we|our|us|i|my|me)\b", re.I)
+_CUR = r"(?:₹|inr|rs\.?)\s?[\d,]+"
+_PRICEY = re.compile(_CUR + r"\s*(?:-|–|to)?\s*[\d,]*\s*(?:/|per\s*)(?:night|day|room)|(?:homestay|hotel|room|dorm|stay|scooter|scooty|bike|rental)[^.]{0,40}" + _CUR
+                     + "|" + _CUR + r"[^.]{0,25}(?:per night|a night|/night|per day|a day|/day)", re.I)
+_STAY_TALK = re.compile(r"look for options|homestay at|stay at|\bbook\w*\s+(?:a |the |your )?(?:homestays?|hotels?|stays?|accommodations?|guesthouses?)|reserve accommodation|check into", re.I)
+_JUNK = re.compile(r"trip (?:cost|under|budget)|genuinely doable|(?:the )?same route|as above|click here|sim cards?", re.I)
+_GENERIC_PLACE = {"falls", "beach", "temple", "point", "garden", "gardens", "valley", "church", "palace", "museum", "viewpoint",
+                  "waterfall", "island", "national", "sanctuary", "river", "rafting", "trek", "trekking", "camp", "market", "estate",
+                  "coorg", "manali", "ooty", "goa", "lake", "beaches", "forest", "views", "sunset", "sunrise", "basilica", "cruise"}
+_FRAGMENT = re.compile(r"^\s*(?:\||(?:yes|no)\b[ ,]|(?:this|that|these|it)\s+(?:corridor|road|route|stretch|place|one|spot)\b|also\b|and\b)", re.I)
+_DATE_RANGE = re.compile(r"\b(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*|"
+                         r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\b", re.I)
+
+
+def _dates_miss(text: str, trip: dict) -> bool:
+    """'Carnival 6-9 February' on a 1-4 February trip: an event the traveller won't see."""
+    try:
+        a = date.fromisoformat(trip["start_date"])
+        b = date.fromisoformat(trip.get("end_date") or trip["start_date"])
+    except Exception:  # noqa: BLE001
+        return False
+    for m in _DATE_RANGE.finditer(text):
+        if m.group(1):
+            d1, d2, mon = int(m.group(1)), int(m.group(2)), m.group(3)
+        else:
+            mon, d1, d2 = m.group(4), int(m.group(5)), int(m.group(6))
+        mi = [x[:3] for x in _MONTHS].index(mon.lower()[:3]) + 1
+        for yr in {a.year, b.year}:
+            try:
+                e1, e2 = date(yr, mi, d1), date(yr, mi, d2)
+            except ValueError:
+                continue
+            if e2 >= a and e1 <= b:
+                return False
+        return True
+    return False
+
+
+_NOT_SAFETY = ("accommodation", "budget", "destination", "food", "sightseeing", "stay", "shopping")
+_CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", re.I)
+
+
+def _itinerary_clash(text: str, trip: dict) -> bool:
+    """A tip that says 'Doddabetta at 5:30 AM' while the plan visits it at 4:50 PM only confuses."""
+    times = [(int(h) % 12 + (12 if ap.lower() == "pm" else 0) + int(m or 0) / 60) for h, m, ap in _CLOCK.findall(text)]
+    if not times or re.search(r"\b(close[sd]?|closing|opens?|until|till|shut)\b", text, re.I):
+        return False  # opening/closing hours are not a suggested visit time
+    low = text.lower()
+    for day in (trip.get("itinerary") or {}).get("days", []):
+        for it in day.get("items", []):
+            if it.get("kind") != "place" or not it.get("title"):
+                continue
+            head = re.sub(r"\s*[,(].*$", "", it["title"]).lower()
+            words = [w for w in re.findall(r"[a-z']{5,}", head) if w not in _GENERIC_PLACE]
+            if not (head in low or any(re.search(r"\b" + re.escape(w) + r"\b", low) for w in words)):
+                continue
+            mm = _CLOCK.match(str(it.get("time") or "").strip())
+            if not mm:
+                continue
+            at = int(mm.group(1)) % 12 + (12 if mm.group(3).lower() == "pm" else 0) + int(mm.group(2) or 0) / 60
+            if all(abs(x - at) > 3 for x in times):
+                return True
+    return False
+
+
+def _evening(clock: str | None) -> bool:
+    m = _CLOCK.search(str(clock or ""))
+    if not m:
+        return False
+    h = int(m.group(1)) % 12 + (12 if m.group(3).lower() == "pm" else 0)
+    return h >= 18 or h < 4
+
+
+def _key(text: str) -> set[str]:
+    body = text.split(":", 1)[1] if ":" in text[:60] else text
+    return set(re.findall(r"[a-z]{4,}", body.lower()))
+
+
+def clean_advice(items: list[dict], trip: dict, *, text_key: str = "text", for_safety: bool = False) -> list[dict]:
+    """Drop duplicates, advice for other seasons (monsoon leeches in January), first-person anecdotes, prices that
+    contradict the app's own numbers, and stay tips filed under safety."""
+    try:
+        month = date.fromisoformat(trip["start_date"]).month
+        months_trip = {month, date.fromisoformat(trip.get("end_date") or trip["start_date"]).month}
+    except Exception:  # noqa: BLE001
+        months_trip = set()
+    out: list[dict] = []
+    keys: list[set[str]] = []
+    for it in items:
+        txt = str(it.get(text_key) or "").strip()
+        if len(txt) < 12:
+            continue
+        ms = _months_in(txt)
+        if ms and months_trip and not (ms & months_trip):
+            continue
+        if _ANECDOTE.search(re.sub(r"[\"“”‘’'].*?[\"“”‘’']", "", txt)):
+            continue
+        if _PRICEY.search(txt) or _JUNK.search(txt) or _FRAGMENT.search(txt) or _itinerary_clash(txt, trip) or _dates_miss(txt, trip):
+            continue
+        mode = (trip.get("transport") or {}).get("chosen_id")
+        ocity = ((trip.get("origin") or {}).get("name") or "").lower()
+        if mode not in ("ride", "car", "hybrid") and (re.search(r"\b(?:nh|sh)[\s-]?\d+", txt, re.I) or (ocity and re.search(r"\bleave\s+" + re.escape(ocity), txt.lower()))):
+            continue  # driving-route advice on a bus/train/flight trip (and web routes from other cities)
+        if for_safety and (_STAY_TALK.search(txt) or str(it.get("category") or "").lower().startswith(_NOT_SAFETY)):
+            continue
+        if re.search(r"beat (the )?traffic", txt, re.I) and ((trip.get("transport") or {}).get("chosen_id") not in ("ride", "car")):
+            continue
+        k = _key(txt)
+        if any(len(k & k2) >= (0.5 if min(len(k), len(k2)) >= 4 else 0.75) * max(1, min(len(k), len(k2))) for k2 in keys):
+            continue
+        keys.append(k)
+        out.append(it)
+    return out
+
+
+def sane_area(area: str | None, trip: dict) -> str:
+    """Booking feeds label Coorg hotels '900 m from Humanabad Station' (a town 500 km away). Keep a landmark only
+    if it is a known place of this trip, the town centre/a beach/a lake, or a railway station near the destination."""
+    a = (area or "").strip()
+    m = re.match(r"([\d.]+\s*k?ms?)\s+from\s+(.+)$", a, re.I)
+    if not m:
+        return a
+    mark = m.group(2).strip()
+    low = mark.lower()
+    if re.search(r"city cent(re|er)|beach|lake|bus stand|airport|market|temple|falls|fort|church|garden|peak|point", low):
+        return a
+    if any(_key(mark) & _key(p["name"]) for p in trip.get("places") or []):
+        return a
+    if "station" in low:
+        # a "station" landmark only makes sense if the destination has a railway station nearby (Madikeri has none)
+        from ..tools import trains as T
+        d = trip.get("destination") or {}
+        if T.nearest_stations(d.get("lat", 0), d.get("lon", 0), n=1, max_km=25, major_only=False):
+            return a
+        return ""
+    return a
+
+
 class StayAgent(Agent):
     name = "stay"
     title = "Stay Scout"
@@ -44,7 +213,7 @@ class StayAgent(Agent):
             lt = live_t.get(t)
             if lt and lt["n"] >= 2:
                 c = F.stay_cost(t, nights, n, dest, mult=lm, live_per_night=lt["median"], live_basis=live_basis)
-                c["hotels"] = [dict(h, price_trip=int(round(h["price"] * lm / 50) * 50)) for h in lt["examples"]]
+                c["hotels"] = [dict(h, area=sane_area(h.get("area"), trip), price_trip=int(round(h["price"] * lm / 50) * 50)) for h in lt["examples"]]
                 c["live"] = True
             else:
                 c = F.stay_cost(t, nights, n, dest, mult=P.mult(trip, "stay"))
@@ -176,9 +345,17 @@ class SafetyAdvisor(Agent):
         if wx.get("tmax", 0) >= 35:
             items.append({"category": "weather", "text": f"Heat up to {wx['tmax']:.0f}°C: do treks before 10 AM, carry ORS.", "source": "open-meteo"})
         if trip.get("gender") in ("female",):
-            items.append({"category": "women", "text": "Prefer trains/buses that arrive after 6 AM; share live location; women-only coaches/seats exist on KSRTC and most trains.", "source": "general"})
+            items.append({"category": "women", "text": "Prefer trains/buses that arrive after 6 AM; share live location; women-only seats exist on state buses and ladies' coaches on most trains.", "source": "general"})
+        items = clean_advice(items, trip, for_safety=True)
         seen = {re.sub(r"[^a-z]", "", i["text"].lower())[:50] for i in items}
-        for cat, text in GENERIC_WARNINGS:
+        elev = wx.get("elevation") or 0
+        gate = (trip.get("transport") or {}).get("forest_gate")
+        mon = date.fromisoformat(trip["start_date"]).month
+        generic = [(c, t_) for c, t_ in GENERIC_WARNINGS
+                   if ("Forest stretches" in t_ and gate) or ("network" in t_ and elev > 600) or ("leeches" in t_ and elev > 400 and mon in (6, 7, 8, 9, 10, 11))]
+        if gate:
+            generic = [(c, t_.replace("Forest stretches on many ghat routes (e.g., Bandipur–Muthanga NH766) are", f"{gate} is")) for c, t_ in generic]
+        for cat, text in generic:
             k = re.sub(r"[^a-z]", "", text.lower())[:50]
             if k not in seen and len(items) < 16:
                 items.append({"category": cat, "text": text, "source": "general"})
@@ -186,11 +363,27 @@ class SafetyAdvisor(Agent):
             "You are a safety-minded Indian travel expert. Keep every item actionable.",
             f"Destination {dest}. Mode: {chosen['title'] if chosen else 'unknown'}. Month {trip.get('travel_month')}. Traveller profile: {trip.get('travellers')} person(s), {trip.get('gender','any')}.\n"
             f"Current notes:\n" + "\n".join(f"- {i['text']}" for i in items) +
-            "\nReturn JSON {\"items\":[{\"category\":str,\"text\":str<=170}], \"emergency\":[{\"name\":str,\"number\":str}]} — dedupe, max 12 items, keep the specific ones (times, roads), add 2 destination-specific items if well known.",
+            "\nReturn JSON {\"items\":[{\"category\":str,\"text\":str<=170}], \"emergency\":[{\"name\":str,\"number\":str}]} — dedupe, max 12 items, keep the specific ones (times, roads). "
+            "You may add up to 2 well-known destination-specific SAFETY items (hazards, closures, scams). No sightseeing, food or hotel suggestions. Never invent times, prices, road numbers or routes.",
             tier="fast", max_tokens=1100,
         )
         if j and isinstance(j.get("items"), list) and len(j["items"]) >= 4:
-            items = [{"category": str(i.get("category", "general")), "text": str(i.get("text", ""))[:180], "source": "advisor"} for i in j["items"] if i.get("text")]
+            ai = [{"category": str(i.get("category", "general")), "text": str(i.get("text", ""))[:180], "source": "advisor"} for i in j["items"] if isinstance(i, dict) and i.get("text")]
+            src = " ".join([i["text"] for i in items] + [t["text"] for t in tips] + [m.get("text", "") for m in (trip.get("must_know") or [])])
+            if chosen:
+                src += " " + " ".join(f"{l.get('title','')} {l.get('depart','')} {l.get('arrive','')} {l.get('detail','')} {l.get('from','')} {l.get('to','')}" for l in chosen.get("legs", []))
+            src_n = re.sub(r"[\s-]+", "", src.lower())
+
+            def grounded(text: str) -> bool:
+                for fig in re.findall(r"\d{1,2}[:.]\d{2}\s*(?:am|pm)?|\b\d{1,2}\s*(?:am|pm)\b|(?:₹|inr|rs\.?)\s?[\d,]+|\b(?:nh|sh)[\s-]?\d+[a-z]?\b|\d[\d,]*\s*km\b|\b\d{1,2}\s*h\s*\d{1,2}\s*m\b", text.lower()):
+                    if re.sub(r"[\s-]+", "", fig) not in src_n:
+                        return False
+                return True
+
+            ai = clean_advice([a for a in ai if grounded(a["text"])], trip, for_safety=True)
+            if len(ai) >= 4:
+                items = ai
+        items = items[:12]
         emergency = (j or {}).get("emergency") or [{"name": "All emergencies", "number": "112"}, {"name": "Tourist helpline", "number": "1363"}, {"name": "Ambulance", "number": "108"}, {"name": "Women helpline", "number": "1091"}]
         out = {"items": items, "emergency": emergency}
         trip["safety"] = out
@@ -212,8 +405,8 @@ OUTFITS = {
     "sightseeing": {"any": "Comfortable layers and walking shoes", "female": "Casual dress or jeans + top, flats", "male": "Tee + jeans, sneakers"},
 }
 POSES = {
-    "waterfall": ["Stand on a rock at the base, back to camera, arms wide; slow shutter for silky water", "Sit on the edge with feet in water, looking at the falls", "Close-up with spray: laugh, hair blowing, 0.5× lens from low angle"],
-    "viewpoint": ["Walk away from the camera along the ridge; shoot from behind at waist level", "Sit on the edge (safely), side profile, horizon at one-third", "Silhouette at golden hour: arms up or hat held out"],
+    "waterfall": ["Stand at the viewing deck or bridge, back to camera, arms wide; slow shutter for silky water", "Sit on a dry rock well away from the current, looking at the falls", "Close-up with spray: laugh, hair blowing, 0.5× lens from low angle"],
+    "viewpoint": ["Walk away from the camera along the ridge; shoot from behind at waist level", "Sit on a bench or rock well back from the drop, side profile, horizon at one-third", "Silhouette at golden hour: arms up or hat held out"],
     "trek": ["Mid-stride on the trail, looking ahead, shot from below", "Hands on knees, catching breath, candid smile", "Summit jump or peace sign with the valley behind"],
     "wildlife": ["Binoculars up, looking off-frame; shoot from the jeep behind", "Quiet candid with the forest as backdrop—no flash", "Frame through the jeep's window bars"],
     "water": ["Bamboo raft: sit sideways, hand trailing in water", "Reflection shot—stand at the shore at sunrise", "Lean on the rail, look at the horizon"],
@@ -223,6 +416,11 @@ POSES = {
     "experience": ["Action shot mid-activity", "Gear-up candid", "Group jump"],
     "sightseeing": ["Candid walking shot", "Over-the-shoulder look back", "Sitting on steps, relaxed"],
 }
+
+
+UNSAFE_POSE = re.compile(r"stand(?:ing)?\s+(?:up\s+)?(?:in|on)\s+(?:the\s+)?(?:raft|boat|kayak|canoe)|foot on the edge|lean(?:ing)?\s+(?:out|over)|hang(?:ing)?\s+(?:off|over)|"
+                         r"(?:on|at) the (?:very )?edge of (?:the )?(?:cliff|drop|falls|ridge)|cliff[- ]edge|(?:sit|stand|perch)\w*\s+on\s+(?:the\s+)?(?:deck\s+|boat\s+)?rail(?:ing)?s?\b|climb\w*\s+(?:over\s+)?(?:the\s+)?(?:railing|barrier|fence)|"
+                         r"rock in (?:the )?(?:flowing|rushing) water|dangl|(?<!water's )(?<!lake's )\bedge\b(?! of the (?:water|lake|pond|shore))", re.I)
 
 
 class StyleAgent(Agent):
@@ -251,12 +449,12 @@ class StyleAgent(Agent):
                     outfit += "; add a fleece/shawl for early mornings"
                 if rainy:
                     outfit += "; pack a poncho, avoid white"
-                spots.append({"day": day["day"], "place": it["title"], "tag": tag, "outfit": outfit, "poses": POSES[tag], "golden_hour": it.get("golden_hour"), "image": it.get("image")})
+                spots.append({"day": day["day"], "place": it["title"], "tag": tag, "outfit": outfit, "poses": POSES[tag], "golden_hour": it.get("golden_hour"), "image": it.get("image"), "time": it.get("time")})
         j = await self.ask(
             "You are a travel stylist and photographer for Indian destinations. Practical, specific, inclusive.",
-            f"Destination {trip['destination']['name']}, weather {wx.get('summary','?')}, traveller: {g}. Spots: " + "; ".join(f"{s['place']} ({s['tag']})" for s in spots[:10]) +
-            "\nReturn JSON {\"spots\":[{\"place\":str,\"outfit\":str<=140,\"colours\":str<=50,\"poses\":[str,str,str],\"camera\":str<=90}], \"general\":[str]} — poses are concrete and safe; 'camera' = lens/time/angle tip; 3 general tips.",
-            tier="fast", max_tokens=1600,
+            f"Destination {trip['destination']['name']}, weather {wx.get('summary','?')}, traveller: {g}. Spots: " + "; ".join(f"{s['place']} ({s['tag']}, visiting {s.get('time') or '?'})" for s in spots[:8]) +
+            "\nReturn JSON {\"spots\":[{\"place\":str,\"outfit\":str<=140,\"colours\":str<=50,\"poses\":[str,str,str],\"camera\":str<=90}], \"general\":[str]} — poses are concrete and SAFE (never on edges, railings, cliff tops, rocks in flowing water, or standing in boats/rafts); 'camera' = lens/time/angle tip; 3 general tips.",
+            tier="fast", max_tokens=2600,
         )
         if j and isinstance(j.get("spots"), list):
             bym = {re.sub(r"[^a-z]", "", s["place"].lower()): s for s in spots}
@@ -269,9 +467,16 @@ class StyleAgent(Agent):
                 if row.get("colours"):
                     s["colours"] = str(row["colours"])[:60]
                 if isinstance(row.get("poses"), list) and len(row["poses"]) >= 2:
-                    s["poses"] = [str(p)[:120] for p in row["poses"][:3]]
+                    safe = [str(p)[:120] for p in row["poses"][:3] if not UNSAFE_POSE.search(str(p))]
+                    fill = [p for p in POSES[s["tag"]] if p not in safe and not UNSAFE_POSE.search(p)]
+                    s["poses"] = (safe + fill)[:3]
                 if row.get("camera"):
-                    s["camera"] = str(row["camera"])[:100]
+                    cam = str(row["camera"])[:100]
+                    pm = "PM" in str(s.get("time") or "")
+                    if not s.get("golden_hour"):
+                        cam = re.sub(r"golden[- ]hour( light)?", "soft light", cam, flags=re.I)
+                    cam = re.sub(r"\bsunrise\b", "sunset", cam, flags=re.I) if pm else re.sub(r"\bsunset\b", "sunrise", cam, flags=re.I) if s.get("time") else cam
+                    s["camera"] = cam
         out = {"profile": g, "spots": spots, "general": (j or {}).get("general") or ["Shoot viewpoints at golden hour (first/last hour of sun).", "Solid colours photograph better than prints in green landscapes.", "Clean the lens; mist and fingerprints ruin hill shots."]}
         if isinstance(trip.get("style"), str):
             trip["travel_style"] = trip["style"]
@@ -337,13 +542,29 @@ class TravelNotes(Agent):
             if t["category"] in ("money", "local", "timing") and len(notes) < 10:
                 if all(t["text"] != n["text"] for n in notes):
                     notes.append({"kind": t["category"], "text": t["text"]})
+        notes = clean_advice(notes, trip)
+        # leave date: overnight buses/trains and two-day rides start the day before day 1
+        leave_day = start
+        if chosen and chosen.get("legs"):
+            dep0 = str(chosen["legs"][0].get("depart") or "")
+            m = re.match(r"(\d{1,2}):(\d{2})\s*(AM|PM)", dep0)
+            if "day before" in dep0:
+                leave_day = start - timedelta(days=1)
+            elif m and chosen.get("arrive_dest_h") is not None:
+                dh = int(m.group(1)) % 12 + (12 if m.group(3) == "PM" else 0) + int(m.group(2)) / 60
+                if dh > float(chosen["arrive_dest_h"]):
+                    leave_day = start - timedelta(days=1)
+        today = date.today()
         timeline = [
-            {"when": (start - timedelta(days=10)).isoformat(), "what": "Book intercity transport (train/bus/flight) — waitlists and sleeper seats fill first."},
+            {"when": max(today, start - timedelta(days=10)).isoformat(), "what": "Book intercity transport (train/bus/flight) — waitlists and sleeper seats fill first."},
             {"when": (start - timedelta(days=7)).isoformat(), "what": "Book stay for all nights; confirm check-in time with homestays."},
             {"when": (start - timedelta(days=2)).isoformat(), "what": "Reserve the rental scooty/bike by phone; confirm helmet count and deposit."},
             {"when": (start - timedelta(days=1)).isoformat(), "what": "Download offline maps, save tickets, withdraw cash, charge power bank."},
-            {"when": start.isoformat(), "what": f"Leave with buffer: {chosen['legs'][0].get('depart','early')} from home." if chosen else "Leave early."},
+            {"when": leave_day.isoformat(), "what": (f"Leave home by {str(chosen['legs'][0].get('depart') or 'early').replace(' (day before)', '')}"
+                                                     + ((" (the night before day 1)." if _evening(chosen['legs'][0].get('depart')) else " (the day before day 1).") if leave_day < start else ".")) if chosen else "Leave early."},
         ]
+        timeline = [x for x in timeline if x["when"] >= today.isoformat()]
+        timeline.sort(key=lambda x: x["when"])
         documents = ["Original driving licence", "Photo ID (Aadhaar/passport)", "Tickets (offline copies)", "Rental agreement + RC/insurance copies", "Emergency contacts written down"]
         j = await self.ask(
             "You are an experienced Indian trip leader writing the final briefing. Precise, warm, no filler.",
@@ -383,7 +604,16 @@ class TravelNotes(Agent):
             if any(len(words & set(_norm(d["text"]).split())) >= 0.7 * max(1, min(len(words), len(_norm(d["text"]).split()))) for d in dedup):
                 continue
             dedup.append(n_)
-        notes = dedup
+        notes = clean_advice(dedup, trip)
+        # the app's own numbers for stay and local transport (tips quoting other prices were dropped above)
+        rec = (trip.get("stay") or {}).get("recommended") or {}
+        if rec.get("per_night"):
+            notes.append({"kind": "money", "text": f"Stay: about ₹{rec['per_night']:,}/night for a {str(rec.get('label') or rec.get('tier') or 'room').lower()} ({rec.get('basis') or 'web prices'})."})
+        loc = next((l for l in (chosen or {}).get("legs", []) if l.get("mode") == "local" and "₹" in str(l.get("detail", ""))), None)
+        if loc:
+            mm = re.match(r"₹(\d[\d,]*)/day", str(loc.get("detail")))
+            if mm:
+                notes.append({"kind": "money", "text": f"{loc['title']}: ₹{mm.group(1)}/day plus petrol; keep the deposit receipt and photos of the vehicle."})
         out = {"notes": notes[:10], "timeline": timeline, "documents": documents, "one_liner": (j or {}).get("one_liner") or f"Daylight on the ghats, cash in the pocket, and {dest} will take care of the rest."}
         trip["notes"] = out
         ctx.log(self.name, f"{len(out['notes'])} notes, {len(timeline)} timeline steps")

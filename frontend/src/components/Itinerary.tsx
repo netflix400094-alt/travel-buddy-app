@@ -3,7 +3,7 @@ import { Sunrise, Sunset, CloudRain, Thermometer } from 'lucide-react'
 import { Card, Chip, Section } from '../ui'
 import { TripMap, DAY_COLORS } from './TripMap'
 
-const ICON: Record<string, string> = { meal: '🍽️', note: '📍', place: '•' }
+const ICON: Record<string, string> = { meal: '🍽️', note: '📍', place: '•', night: '🌙' }
 
 export function ItineraryView({ trip, compact = false }: { trip: any; compact?: boolean }) {
   const it = trip.itinerary

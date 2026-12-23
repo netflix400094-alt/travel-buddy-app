@@ -126,7 +126,7 @@ async def flight_quotes(o_city: str, d_city: str) -> dict | None:
                 airline = re.sub(r"^(?:Details|Book Flight|Flight|Seats|Refundable|Partial Refundable|Flat \d+% off on Seats)\s+", "", airline).strip()
                 airline = re.sub(r"^.*\b(?:Seats|Refundable|Details)\s+", "", airline).strip()
                 airport = None
-                am = re.match(r"(.*?\b(?:Airport|International|Intl))\s+(.+)$", airline)
+                am = re.match(r"(.*\b(?:Airport|International|Intl))\s+(.+)$", airline)
                 if am:
                     airport, airline = am.group(1).strip(), am.group(2).strip()
                 if (no, dep) in seen:

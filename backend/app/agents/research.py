@@ -230,6 +230,8 @@ class DestinationScout(Agent):
             if r:
                 o["state"] = r.get("state")
                 o["city"] = o.get("city") or r.get("city")
+        if o.get("type") in ("city", "town", "administrative") and o.get("name"):
+            o["city"] = o["name"]  # New Delhi's reverse-geocoded "city" is "Chanakya Puri"; keep the city the user typed
         trip["crow_km"] = round(haversine_km(o["lat"], o["lon"], d["lat"], d["lon"]), 1)
         dest_name = d["name"]
 

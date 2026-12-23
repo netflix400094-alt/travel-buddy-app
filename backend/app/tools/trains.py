@@ -123,6 +123,19 @@ def _index() -> tuple[dict, dict, dict]:
     return by_code, by_name, by_alias
 
 
+def days_human(days_str: str) -> str:
+    """'SMTWTFS' -> 'daily', '·M·····' -> 'Mondays only', 'SMT·TFS' -> 'daily except Wed'."""
+    on = [DAY_NAMES[i] for i, c in enumerate(days_str or "") if c != "·"]
+    off = [DAY_NAMES[i] for i, c in enumerate(days_str or "") if c == "·"]
+    if len(on) == 7 or not days_str:
+        return "daily"
+    if len(on) == 1:
+        return {"Sun": "Sundays", "Mon": "Mondays", "Tue": "Tuesdays", "Wed": "Wednesdays", "Thu": "Thursdays", "Fri": "Fridays", "Sat": "Saturdays"}[on[0]] + " only"
+    if len(off) <= 2:
+        return "daily except " + " & ".join(off)
+    return ", ".join(on)
+
+
 def station(code: str) -> dict | None:
     return _index()[0].get(code.upper())
 

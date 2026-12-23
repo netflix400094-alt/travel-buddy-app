@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 from datetime import date, timedelta
 
 from .. import memory
@@ -76,7 +77,8 @@ class TransportPlanner(Agent):
                 home = dict(o, note="Exact home not found; using city centre")
             trip["home"] = home
         hl, hn = (home["lat"], home["lon"]), (trip.get("home_text") or home.get("name") or "Home").split(",")[0].strip() or "Home"
-        ocity = o.get("city") or o["name"]
+        # the geocoder's "city" for New Delhi is "Chanakya Puri" (whose bus stand lookup lands in Puri, Odisha): use the typed city
+        ocity = o["name"] if o.get("type") in ("city", "town", "administrative") or not o.get("city") else o["city"]
         dname = d["name"]
         ctx.log(self.name, f"Home → {home.get('display_name', hn)[:70]}")
 
@@ -85,10 +87,16 @@ class TransportPlanner(Agent):
         d_rail = T.nearest_stations(d["lat"], d["lon"], n=3, max_km=160) or []
         o_air = T.nearest_airports(hl[0], hl[1], n=1, max_km=200)
         d_air = T.nearest_airports(d["lat"], d["lon"], n=2, max_km=260)
-        term = _nearest_terminal(ocity, hl[0], hl[1], govt_only=True) or _nearest_terminal(ocity, hl[0], hl[1])
-        term_private = _nearest_terminal(ocity, hl[0], hl[1])
+        term = term_private = None
+        for key_ in (ocity, o.get("name"), o.get("district"), o.get("display_name"), (home or {}).get("display_name")):
+            term = _nearest_terminal(key_, hl[0], hl[1], govt_only=True) or _nearest_terminal(key_, hl[0], hl[1])
+            if term:
+                term_private = _nearest_terminal(key_, hl[0], hl[1])
+                break
         if not term:
-            g = await geocode_one(f"{ocity} bus stand")
+            g = await geocode_one(f"{ocity} bus stand", hint=ocity)
+            if g and haversine_km(hl[0], hl[1], g["lat"], g["lon"]) > 60:
+                g = None  # a namesake bus stand in another state
             term = (g["name"] if g else f"{ocity} bus stand", g["lat"] if g else o["lat"], g["lon"] if g else o["lon"])
         d_term = (f"{dname} bus stand", d["lat"], d["lon"])
 
@@ -163,7 +171,11 @@ class TransportPlanner(Agent):
         _bm = P.live_mult if bmk else P.mult
         buses = F.bus_fares(tk["km"], f"{ocity}>{dname}", mult=_bm(trip, "bus_out"), market=bmk)
         buses_ret = F.bus_fares(tk["km"], f"{ocity}>{dname}", mult=_bm(trip, "bus_ret"), market=bmk)
-        pick = next((b for b in buses if b["type"] == "ac_sleeper"), buses[-1]) if (budget_travel_pp or 1e9) > (buses[-1]["fare"] * 2 + 1500) else next((b for b in buses if b["type"] in ("govt_semi_deluxe", "nonac_sleeper")), buses[1])
+        roomy = (budget_travel_pp or 1e9) > (buses[-1]["fare"] * 2 + 1500)
+        if bus_h < 5.5:  # a short daytime hop: seats, not sleeper berths
+            pick = next((b for b in buses if b["type"] == ("ac_seater" if roomy else "govt_semi_deluxe")), buses[1])
+        else:
+            pick = next((b for b in buses if b["type"] == "ac_sleeper"), buses[-1]) if roomy else next((b for b in buses if b["type"] in ("govt_semi_deluxe", "nonac_sleeper")), buses[1])
         if pick["type"] in ("ac_sleeper", "nonac_sleeper") and term_private and term_private != term:
             term = term_private
             dist["home_term"] = await routing.drive(hl[0], hl[1], term[1], term[2])
@@ -203,7 +215,7 @@ class TransportPlanner(Agent):
              "depart": _clock(ret_dep_h), "arrive": _clock(ret_arr_h) + (" (+1 day)" if ret_arr_h >= 24 else ""), "cost": next((x["fare"] for x in buses_ret if x["type"] == pick["type"]), pick["fare"]) * n, "km": tk["km"], "duration_h": bus_h,
              "detail": ("Return on the last evening to save a night's stay." if overnight else "Afternoon departure; reach home by night.") + forest_ret_note},
             {"mode": "ride", "icon": MODE_ICON["cab"], "from": term[0], "to": hn, "title": "Cab/Rapido home", "cost": ride_o[ride_mode] * (1 if ride_mode != "rapido_bike" else n), "km": dist["home_term"]["km"], "duration_h": dist["home_term"]["hours"],
-             "detail": "Early-morning arrival: Rapido/autos are plentiful outside bus stands."},
+             "detail": _arrival_hint(ret_arr_h)},
         ]
         if bus_h <= 20:  # nobody takes a single 30-80 h bus; long routes get train/flight options instead
           options.append(_option("bus", "Bus + scooty there", "Cheapest hands-off option. Sleep on the way, ride free at the destination.", legs_a, n,
@@ -251,14 +263,17 @@ class TransportPlanner(Agent):
                 elev = (trip.get("weather") or {}).get("elevation") or 0
                 hill = elev > 1200
                 if hill:  # mountain roads (NJP→Darjeeling, Kalka→Shimla) run ~25 km/h, far slower than routing engines assume
-                    drd = dict(drd, hours=round(max(drd["hours"], drd["km"] / (24 if (d.get("lat") or 0) > 25 else 28)), 2))
+                    # long hops (Una→Manali) are mostly on highways: the slow ghat part is the last ~80 km
+                    slow = 24 if (d.get("lat") or 0) > 25 else 28
+                    hop_h = drd["km"] / slow if drd["km"] <= 80 else 80 / slow + (drd["km"] - 80) / 34
+                    drd = dict(drd, hours=round(max(drd["hours"], hop_h), 2))
                 arr_st = _h(t["arr"])
                 night_arrival = arr_st < 4.5 or arr_st >= 23
                 onward_start = 5.5 if arr_st < 4.5 else arr_st + 0.4
                 onward = "bus" if drd["km"] > 35 else "cab"
                 # state buses ~₹1.1/km; hill shared jeeps/taxis (NJP→Darjeeling ₹250–300 for 70 km) ~₹3.8/km
-                jeep = hill and (d.get("lat") or 0) > 25  # Himalaya/NE: shared jeeps; Nilgiris/Western Ghats: cheap state buses
-                onward_cost = (int(drd["km"] * (3.8 if jeep else 1.1) * n + 10 * n) // 10 * 10) if onward == "bus" else F.ride_hail(drd["km"], dname)["cab_mini"]
+                jeep = hill and (d.get("lat") or 0) > 25 and drd["km"] <= 90  # short Himalaya/NE hops: shared jeeps; long ones and the south: state buses
+                onward_cost = (int(drd["km"] * (3.8 if jeep else 2.0 if hill and (d.get("lat") or 0) > 25 else 1.1) * n + 10 * n) // 10 * 10) if onward == "bus" else F.ride_hail(drd["km"], dname)["cab_mini"]
                 fare = t["fares"].get(cls or "SL") or 0
                 ride_r = F.ride_hail(home_rail["km"], ocity, night=_is_night(t["dep"]))
                 rmode = "rapido_bike" if n == 1 and home_rail["km"] < 25 else "cab_mini"
@@ -296,7 +311,7 @@ class TransportPlanner(Agent):
                      "cost": ride_r[rmode] * (n if rmode == "rapido_bike" else 1), "km": home_rail["km"], "duration_h": home_rail["hours"], "detail": f"{home_rail['km']} km to {os_['name']} ({os_['code']}); be at the platform 30 min early."},
                     {"mode": "train", "icon": MODE_ICON["train"], "from": os_["name"], "to": ds_["name"], "title": f"{t['number']} {t['name']} · {cls or 'SL'}", "depart": t["dep"], "arrive": t["arr"] + (" (+1 day)" if t["arr_date"] != t["dep_date"] else ""),
                      "cost": fare * n, "km": t.get("distance_km"), "duration_h": t["duration_h"],
-                     "detail": f"{_hours(t['duration_h'])} · availability {cls or 'SL'}: {avail_txt}" + (f" (confirm chance {int(st['chance']*100)}%)" if st and st.get("chance") is not None else "") + f". Runs {t['days_str']}. Fares: " + ", ".join(f"{k} ₹{v}" for k, v in t["fares"].items()),
+                     "detail": f"{_hours(t['duration_h'])} · availability {cls or 'SL'}: {avail_txt}" + (f" (confirm chance {int(st['chance']*100)}%)" if st and st.get("chance") is not None else "") + f". Runs {T.days_human(t['days_str'])}. Fares: " + ", ".join(f"{k} ₹{v}" for k, v in t["fares"].items()),
                      "links": t.get("links"), "availability": t.get("availability")},
                     {"mode": onward, "icon": MODE_ICON["bus" if onward == "bus" else "cab"], "from": ds_["name"], "to": dname, "title": ("Local bus" if onward == "bus" else "Cab") + f" to {dname}", "cost": onward_cost, "km": drd["km"], "duration_h": drd["hours"],
                      "depart": _clock(onward_start), "arrive": _clock(onward_start + drd["hours"]),
@@ -309,7 +324,7 @@ class TransportPlanner(Agent):
                         {"mode": onward, "icon": MODE_ICON["bus" if onward == "bus" else "cab"], "from": dname, "to": r_from["name"], "title": f"Back to {r_from['name']}", "depart": _clock(_h(ret_t["dep"]) - hop_back["hours"] - 1.0), "arrive": _clock(_h(ret_t["dep"]) - 0.75), "cost": back_cost, "km": hop_back["km"], "duration_h": hop_back["hours"], "detail": f"{hop_back['km']} km; keep 45 min slack for " + ("ghat roads and traffic." if (trip.get("weather") or {}).get("elevation", 0) and (trip.get("weather") or {}).get("elevation", 0) > 600 else "city traffic.")},
                         {"mode": "train", "icon": MODE_ICON["train"], "from": r_from["name"], "to": r_to["name"], "title": f"{ret_t['number']} {ret_t['name']} · {ret_cls} (return)", "depart": ret_t["dep"], "arrive": ret_t["arr"] + (" (+1 day)" if ret_t["arr_date"] != ret_t["dep_date"] else ""),
                          "cost": ret_t["fares"][ret_cls] * n, "duration_h": ret_t["duration_h"],
-                         "detail": f"{_hours(ret_t['duration_h'])} · availability {ret_cls}: {rst.get('raw') or 'not checked — tap ⚡ in the Trains tab'}" + (f" (confirm chance {int(rst['chance']*100)}%)" if rst.get("chance") is not None else "") + f". Runs {ret_t['days_str']}.",
+                         "detail": f"{_hours(ret_t['duration_h'])} · availability {ret_cls}: {rst.get('raw') or 'not checked — tap ⚡ in the Trains tab'}" + (f" (confirm chance {int(rst['chance']*100)}%)" if rst.get("chance") is not None else "") + f". Runs {T.days_human(ret_t['days_str'])}.",
                          "links": ret_t.get("links"), "availability": ret_t.get("availability")},
                         {"mode": "ride", "icon": MODE_ICON["cab"], "from": r_to["name"], "to": hn, "title": "Cab/Rapido home", "cost": ride_back[rmode] * (n if rmode == "rapido_bike" else 1), "km": home_back["km"], "duration_h": home_back["hours"],
                          "detail": f"{home_back['km']} km from {r_to['name']}." + (" Late arrival: book the cab before you get down." if _is_night(ret_t["arr"]) else "")},
@@ -344,7 +359,7 @@ class TransportPlanner(Agent):
         daylight_ok = arrive <= sunset_h - 1.0
         latest_start = sunset_h - 1.0 - total_ride
         safety_c = [
-            f"Ride only in daylight: {int(hd['km'])} km ≈ {_hours(total_ride)} with breaks. Start by {_clock(min(latest_start, earliest + 1))} to reach before {_clock(sunset_h - 1)}.",
+            f"Ride only in daylight: {int(hd['km'])} km ≈ {_hours(total_ride)} with breaks. Leave by {_clock(min(latest_start, earliest + 1))} and you reach ~{_clock(min(latest_start, earliest + 1) + total_ride)}, well before dark (sunset {_clock(sunset_h)}).",
             "Break every 90–120 min; hydrate; no riding after dark on ghat/forest sections.",
             "Full-face helmet for both, riding gloves, rain liner; carry DL, RC, insurance, PUC (rental gives copies).",
         ] + ([f"Forest stretch rules reported: {forest_tips[0][:160]}"] if forest_tips else []) + night_tips[:1]
@@ -379,7 +394,7 @@ class TransportPlanner(Agent):
             daylight_ok = True
             safety_c[0] = (f"Daylight only: {int(hd['km'])} km is ~{_hours(total_ride)} with breaks — too long for one day, so stop overnight in {halt['town']} "
                            f"(~{_hours(first_h)} from home). Leave home the day before at {_clock(earliest)}; ride the last ~{_hours(second_h)} at first light.")
-            safety_c = [x for x in safety_c if not x.startswith("⚠")]
+            safety_c = [x for x in safety_c if not x.startswith(("⚠", "Ride only in daylight"))]
         legs_c = [
             {"mode": "bike", "icon": MODE_ICON["bike"], "from": hn, "to": dname, "title": ("Own bike" if own else bike["label"]) + f" · {int(hd['km'])} km",
              "depart": _clock(earliest), "arrive": _clock(arrive), "cost": 0 if own else bike["rent"] + bike["extra_km_charge"], "km": hd["km"], "duration_h": total_ride,
@@ -529,9 +544,16 @@ class TransportPlanner(Agent):
                     op["best_for"] = str(row["best_for"])[:70]
                 if row.get("pro_tip"):
                     op["pro_tip"] = str(row["pro_tip"])[:150]
+                facts = " ".join(f"{l.get('title','')} {l.get('depart','')} {l.get('arrive','')} {l.get('detail','')} {l.get('from','')} {l.get('to','')}" for l in op["legs"])
+                facts = re.sub(r"\s+", "", (facts + " " + " ".join(op["safety_notes"]) + " " + " ".join(trip.get("warnings") or [])).lower())
                 for s_ in row.get("safety_notes", [])[:3]:
+                    s_ = str(s_ or "")
+                    # the model must not invent times or road numbers: keep a note only if each one is in our data
+                    figs = re.findall(r"\d{1,2}[:.]\d{2}\s*(?:am|pm)?|\b\d{1,2}\s*(?:am|pm)\b|\b(?:nh|sh)[- ]?\d+[a-z]?\b|\b\d{1,2}\s*h\s*\d{1,2}\s*m\b", s_.lower())
+                    if any(re.sub(r"[\s-]", "", f_) not in facts.replace("-", "") for f_ in figs):
+                        continue
                     if s_ and s_ not in op["safety_notes"]:
-                        op["safety_notes"].append(str(s_))
+                        op["safety_notes"].append(s_)
 
         trip["transport"] = {
             "options": options,
@@ -539,6 +561,7 @@ class TransportPlanner(Agent):
                      "origin_airport": o_air[0]["code"] if o_air else None, "dest_airport": d_air[0]["code"] if d_air else None},
             "distances": {k: v for k, v in dist.items()},
             "petrol": petrol,
+            "forest_gate": gate[0]["name"] if gate else None,
             "chosen_id": (trip.get("transport") or {}).get("chosen_id"),
         }
         ctx.log(self.name, f"{len(options)} options · best: {options[0]['title']} ₹{options[0]['cost_total']:,}")
@@ -709,6 +732,15 @@ def _clock(h: float) -> str:
     if mm == 60:
         hh, mm = (hh + 1) % 24, 0
     return f"{hh % 12 or 12}:{mm:02d} {'AM' if hh < 12 else 'PM'}"
+
+
+def _arrival_hint(h: float) -> str:
+    h %= 24
+    if h < 5.0:
+        return f"Arrives ~{_clock(h)}: book the cab before you get down; Rapido is thin at this hour."
+    if h < 8.5:
+        return "Early-morning arrival: Rapido/autos are plentiful outside bus stands."
+    return "Rapido/autos wait outside the bus stand."
 
 
 def _option(id_: str, title: str, tagline: str, legs: list[dict], n: int, *, time_h: float, comfort: int, safety: int, pros: list[str], cons: list[str], safety_notes: list[str] | None = None, feasible: bool = True, arrive_h: float | None = None, leave_h: float | None = None) -> dict:

@@ -75,8 +75,8 @@ def ride_hail(km: float, city: str | None, *, night: bool = False) -> dict[str, 
 # ---- intercity bus ----
 BUS_TYPES = {
     "govt_ordinary": {"label": "State bus (ordinary)", "per_km": 1.35, "min": 120, "comfort": 1},
-    "govt_semi_deluxe": {"label": "State semi-deluxe / Rajahamsa", "per_km": 1.7, "min": 180, "comfort": 2},
-    "ac_seater": {"label": "AC seater (Airavat / Volvo)", "per_km": 2.4, "min": 300, "comfort": 3},
+    "govt_semi_deluxe": {"label": "State semi-deluxe", "per_km": 1.7, "min": 180, "comfort": 2},
+    "ac_seater": {"label": "AC seater (Volvo)", "per_km": 2.4, "min": 300, "comfort": 3},
     "nonac_sleeper": {"label": "Non-AC sleeper (private)", "per_km": 2.5, "min": 400, "comfort": 3},
     "ac_sleeper": {"label": "AC sleeper (private Volvo/Scania)", "per_km": 3.4, "min": 600, "comfort": 4},
 }
