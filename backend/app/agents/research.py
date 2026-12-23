@@ -272,6 +272,7 @@ class DestinationScout(Agent):
         ctx.log(self.name, f"Holidify: {len(lst)} attractions listed" if lst else "Holidify had no list; using Wikivoyage/LLM")
         wv = await places_tool.wikivoyage_sections(dest_name)
         trip["wikivoyage"] = wv
+        trip.pop("thin_places", None)
         if not lst:
             names: list[str] = []
             see = wv.get("see", "") + " " + wv.get("do", "")
@@ -288,6 +289,10 @@ class DestinationScout(Agent):
             )
             llm_names = [str(p["name"]) for p in (j or {}).get("places", []) if isinstance(p, dict) and p.get("name")]
             names = llm_names + [n_ for n_ in names if n_ not in llm_names]
+            if len(llm_names) < 6:
+                trip["thin_places"] = True
+                ctx.log(self.name, "Attraction list is thin: Holidify is unreachable from this server and the AI is busy (free-tier rate limit). "
+                                   "Re-run research in ~15 minutes for a fuller list.", "warn")
             uniq: list[str] = []
             for n_ in names:
                 if not any(same_place(n_, u) for u in uniq):

@@ -199,6 +199,12 @@ function ResearchView({ trip, refresh }: { trip: any; refresh: () => void }) {
           <Button variant="soft" onClick={async () => { setRerun(true); await api.research(trip.id); setTimeout(refresh, 500); setRerun(false) }}><RefreshCw className="h-4 w-4 inline mr-1" />{rerun ? 'Retrying…' : 'Retry research'}</Button>
         </Card>
       )}
+      {trip.thin_places && !running && trip.status !== 'error' && (
+        <Card className="p-5 mt-5 flex items-center justify-between gap-4 border-l-2 border-l-gold/70">
+          <div className="text-sm"><span className="text-gold font-semibold">Short list of places.</span> <span className="text-mist">The AI is busy (free-tier limit) and the main listing site isn't reachable from the server, so only a few attractions were found. Retry in about 15 minutes for a fuller plan.</span></div>
+          <Button variant="soft" onClick={async () => { setRerun(true); await api.research(trip.id); setTimeout(refresh, 500); setRerun(false) }}><RefreshCw className="h-4 w-4 inline mr-1" />{rerun ? 'Retrying…' : 'Retry research'}</Button>
+        </Card>
+      )}
       {places.length > 0 && (
         <Section kicker="Rated from traveller feedback" title="Places worth your time" right={<span className="text-xs text-mist">{places.filter((p: any) => p.rating).length} with ratings · {trip.sources?.length || 0} sources read</span>}>
           <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3">
