@@ -91,6 +91,7 @@ export function Trains() {
                         {t.notes && <div className="text-[11px] text-gold/80 mt-1">{t.notes}</div>}
                         <div className="flex flex-wrap gap-1 mt-1">
                           {t.special && <Chip tone="gold">special train{t.valid_to ? ` · runs till ${t.valid_to}` : ''}</Chip>}
+                          {(!t.classes || t.classes.length === 0) && <Chip tone="mist">unreserved only (buy at the station)</Chip>}
                           {t.catered && <Chip>meals included in fare</Chip>}
                           {t.fare_source === 'estimated' && <Chip tone="mist">fares estimated by distance</Chip>}
                           {t.also?.length > 0 && <Chip tone="mist">also {t.also.slice(0, 2).join(', ')}</Chip>}

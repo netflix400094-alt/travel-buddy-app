@@ -809,9 +809,11 @@ async def search_connecting(frm: str, to: str, d: date, *, classes: list[str] | 
         for t1 in l1:
             arr_d = arrival_date(t1, d)
             arr_h = _hm(t1["arr"].replace(":", ".")) or 0
+            if not t1["classes"]:
+                continue  # unreserved-only (MEMU/passenger): no seat to book for a planned connection
             for t2 in l2_all:
-                if t2["from_code"] != t1["to_code"]:
-                    continue  # the change must happen at the same station, not across town
+                if t2["from_code"] != t1["to_code"] or not t2["classes"]:
+                    continue  # the change must happen at the same station, on a train with reserved classes
                 for dd in (arr_d, arr_d + timedelta(days=1)):
                     if not runs_on(t2, dd):
                         continue
