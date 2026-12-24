@@ -50,6 +50,7 @@ export function ItineraryView({ trip, compact = false }: { trip: any; compact?: 
                         {(it2.why || it2.detail) && <div className="text-xs text-mist mt-0.5 line-clamp-2">{it2.why || it2.detail}</div>}
                         {it2.timings && <div className="text-[11px] text-mist/60 mt-0.5">⏰ {it2.timings}{it2.best_time ? ` · best ${it2.best_time}` : ''}</div>}
                         {it2.season_note && <div className="text-[11px] text-gold/90 mt-0.5">🗓️ {it2.season_note}</div>}
+                        {it2.extra?.label && <div className="text-[11px] text-teal/90 mt-0.5">🎟️ {it2.extra.label}</div>}
                       </div>
                       {it2.image && !compact && <img src={it2.image} alt="" loading="lazy" className="h-14 w-20 rounded-lg object-cover shrink-0 hidden sm:block" />}
                     </div>

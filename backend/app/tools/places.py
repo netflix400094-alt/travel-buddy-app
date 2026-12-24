@@ -1,7 +1,8 @@
 """Attractions, ratings and destination knowledge.
 
 Primary: Holidify (server-rendered list + per-place JSON-LD ratings, timings, fees).
-Backups: Wikivoyage "See/Do" sections, Wikipedia summaries/images, DuckDuckGo site search.
+Backups: Wikidata nearby sights ranked by Wikipedia readership, Wikivoyage "See/Do" sections,
+Wikipedia summaries/images, DuckDuckGo site search.
 """
 from __future__ import annotations
 
@@ -281,6 +282,151 @@ async def wiki_geosearch(name: str, destination: str, dlat: float, dlon: float, 
     return {}
 
 
+# Wikidata classes a sightseer visits (checked by label; subclasses match one level down)
+WD_TYPES = {
+    "Q34038": "waterfall", "Q842402": "temple", "Q5393308": "temple", "Q44613": "monastery", "Q57821": "fort", "Q16560": "palace",
+    "Q23397": "lake", "Q40080": "beach", "Q133056": "pass", "Q46169": "national park", "Q179049": "nature reserve",
+    "Q473972": "protected area", "Q12323": "dam", "Q33506": "museum", "Q207694": "museum", "Q570116": "attraction",
+    "Q39816": "valley", "Q177380": "hot spring", "Q16970": "church", "Q2977": "church", "Q1088552": "church", "Q32815": "mosque",
+    "Q167346": "garden", "Q1107656": "garden", "Q22698": "park", "Q35509": "cave", "Q23442": "island", "Q8502": "mountain",
+    "Q54050": "hill", "Q839954": "archaeological site", "Q4989906": "monument", "Q43501": "zoo", "Q6017969": "viewpoint",
+    "Q381885": "tomb", "Q162875": "tomb", "Q24398318": "religious building", "Q1370598": "religious building",
+    "Q1081138": "historic site", "Q4421": "forest", "Q185113": "cape",
+}
+# typical visit length by kind, used until reviews/AI say otherwise
+TYPE_HOURS = {"waterfall": 1.5, "temple": 1.0, "monastery": 1.5, "fort": 1.5, "palace": 1.5, "lake": 1.5, "beach": 2.0, "pass": 3.0,
+              "national park": 3.0, "nature reserve": 3.0, "protected area": 3.0, "dam": 1.0, "museum": 1.5, "valley": 2.5,
+              "hot spring": 1.5, "church": 0.75, "mosque": 0.75, "garden": 1.5, "park": 1.0, "cave": 1.5, "island": 2.0, "mountain": 3.0,
+              "hill": 2.0, "archaeological site": 1.5, "monument": 1.0, "zoo": 2.0, "viewpoint": 1.0, "tomb": 0.75,
+              "religious building": 0.75, "historic site": 1.5, "forest": 2.0, "cape": 1.0, "attraction": 1.5}
+_WD_PRIORITY = ["waterfall", "monastery", "temple", "fort", "palace", "lake", "beach", "pass", "national park", "museum", "viewpoint",
+                "garden", "cave", "dam", "valley", "hot spring", "zoo", "tomb", "church", "mosque", "island", "mountain", "hill",
+                "nature reserve", "protected area", "forest", "archaeological site", "monument", "historic site", "religious building",
+                "park", "cape", "attraction"]
+
+
+async def _sparql(query: str, *, ttl: int) -> list[dict]:
+    hdr = {**WIKI_HEADERS, "Accept": "application/sparql-results+json"}
+    for _ in range(2):
+        r = await http.request("GET", "https://query.wikidata.org/sparql", params={"query": query, "format": "json"},
+                               headers=hdr, ttl=ttl, timeout=40, retries=1)
+        if r is not None and r.status_code == 429:  # the query service asks for a pause; respect it once
+            try:
+                wait = float(r.headers.get("retry-after") or 5)
+            except ValueError:
+                wait = 5.0
+            await asyncio.sleep(min(max(wait, 2.0), 15.0))
+            continue
+        if r is None or r.status_code != 200:
+            return []
+        try:
+            return r.json()["results"]["bindings"]
+        except Exception:  # noqa: BLE001
+            return []
+    return []
+
+
+async def wiki_pageviews(titles: list[str]) -> dict[str, int]:
+    """English Wikipedia views over the last ~60 days, per title: a fair popularity signal for sights."""
+    out: dict[str, int] = {}
+    uniq = list(dict.fromkeys(t for t in titles if t))
+    for i in range(0, len(uniq), 50):
+        chunk = uniq[i:i + 50]
+        cont: dict = {}
+        for _ in range(8):
+            j = await http.get_json("https://en.wikipedia.org/w/api.php", headers=WIKI_HEADERS, ttl=7 * 86400, timeout=15, retries=1,
+                                    params={"action": "query", "prop": "pageviews", "titles": "|".join(chunk), "redirects": 1,
+                                            "format": "json", "formatversion": 2, **cont})
+            q = (j or {}).get("query") or {}
+            back = {x["to"]: x["from"] for x in q.get("redirects", [])}
+            norm = {x["to"]: x["from"] for x in q.get("normalized", [])}
+            for pg in q.get("pages", []):
+                if "pageviews" not in pg:
+                    continue
+                t = pg.get("title", "")
+                t = back.get(t, t)
+                t = norm.get(t, t)
+                out[t] = sum(v or 0 for v in (pg.get("pageviews") or {}).values())
+            if not j or "continue" not in j:
+                break
+            cont = j["continue"]
+    return out
+
+
+async def wikidata_nearby(lat: float, lon: float, *, radius_km: int = 40, limit: int = 90) -> list[dict]:
+    """Sights with an English Wikipedia article within radius_km, with coordinates, kind, photo and readership."""
+    from urllib.parse import unquote
+
+    vals = " ".join("wd:" + k for k in WD_TYPES)
+    q = f"""SELECT ?item ?itemLabel ?lat ?lon ?article (MAX(?el) AS ?elev) (SAMPLE(?im) AS ?img) (GROUP_CONCAT(DISTINCT ?type) AS ?types) WHERE {{
+  SERVICE wikibase:around {{ ?item wdt:P625 ?loc. bd:serviceParam wikibase:center "Point({lon:.3f} {lat:.3f})"^^geo:wktLiteral.
+                            bd:serviceParam wikibase:radius "{radius_km}". }}
+  ?item wdt:P31/wdt:P279? ?type. VALUES ?type {{ {vals} }}
+  ?article schema:about ?item; schema:isPartOf <https://en.wikipedia.org/>.
+  OPTIONAL {{ ?item wdt:P2044 ?el }}
+  OPTIONAL {{ ?item wdt:P18 ?im }}
+  BIND(geof:latitude(?loc) AS ?lat) BIND(geof:longitude(?loc) AS ?lon)
+  SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en". }}
+}} GROUP BY ?item ?itemLabel ?lat ?lon ?article LIMIT {limit}"""
+    rows = await _sparql(q, ttl=14 * 86400)
+    seen: set[str] = set()
+    out: list[dict] = []
+    for b in rows:
+        qid = b["item"]["value"].rsplit("/", 1)[-1]
+        name = b.get("itemLabel", {}).get("value", "")
+        if qid in seen or not name or re.fullmatch(r"Q\d+", name):
+            continue
+        seen.add(qid)
+        kinds = {WD_TYPES.get(t.rsplit("/", 1)[-1]) for t in b.get("types", {}).get("value", "").split()} - {None}
+        kind = next((k for k in _WD_PRIORITY if k in kinds), "attraction")
+        try:
+            elev = float(b["elev"]["value"]) if b.get("elev") else None
+        except ValueError:
+            elev = None
+        img = b.get("img", {}).get("value")
+        out.append({
+            "name": name, "wikidata": qid, "kind_wd": kind, "kinds_wd": sorted(kinds), "elev": elev,
+            "lat": float(b["lat"]["value"]), "lon": float(b["lon"]["value"]),
+            "wiki_title": unquote(b["article"]["value"].rsplit("/", 1)[-1]).replace("_", " "),
+            "image": (img.replace("http://", "https://") + "?width=900") if img else None,
+        })
+    pv = await wiki_pageviews([x["wiki_title"] for x in out])
+    for x in out:
+        x["pageviews"] = pv.get(x["wiki_title"])
+    return out
+
+
+def rank_wikidata(items: list[dict], dlat: float, dlon: float, dest_name: str) -> list[dict]:
+    """Visitable, known sights first: readership weighted by distance from the centre.
+
+    Drops climbing peaks (> 3,800 m), barely-read stubs and the destination itself."""
+    import math
+
+    dest = re.sub(r"[^a-z]", "", dest_name.lower())
+    keep = []
+    for x in items:
+        if x["kind_wd"] in ("mountain", "hill") and (x.get("elev") or 0) > 3800:
+            continue  # Deo Tibba, Indrasan...: expeditions, not sightseeing
+        if x.get("pageviews") is not None and x["pageviews"] < 60:
+            continue
+        if re.sub(r"[^a-z]", "", x["name"].lower()) in (dest, dest + "valley", dest + "district"):
+            continue
+        d = haversine_km(x["lat"], x["lon"], dlat, dlon)
+        x["km_from_center"] = round(d, 1)
+        x["_rank"] = math.log1p(x.get("pageviews") or 30) / (1 + (d / 30) ** 2)
+        keep.append(x)
+    keep.sort(key=lambda x: -x["_rank"])
+    # variety: Old Goa alone has seven famous churches; after four of a kind the rest go to the back
+    count: dict[str, int] = {}
+    first, later = [], []
+    for x in keep:
+        x.pop("_rank", None)
+        k = x["kind_wd"]
+        count[k] = count.get(k, 0) + 1
+        (first if count[k] <= 4 else later).append(x)
+    return first + later
+
+
 async def enrich_places(destination: str, dest_lat: float, dest_lon: float, places: list[dict], *, limit: int = 18) -> list[dict]:
     """Fetch rating/timings/fees per place and resolve coordinates. Records ratings into memory."""
     places = places[:limit]
@@ -290,22 +436,35 @@ async def enrich_places(destination: str, dest_lat: float, dest_lon: float, plac
         q = dict(p, **det)
         if not q.get("lat"):
             # Wikipedia coordinates are fast and precise for notable places
-            w = await wikipedia_summary(p["name"])
+            w = await wikipedia_summary(p.get("wiki_title") or p["name"])
             if w.get("lat") and haversine_km(w["lat"], w["lon"], dest_lat, dest_lon) < 120:
                 q["lat"], q["lon"] = w["lat"], w["lon"]
+                if w.get("title"):
+                    q.setdefault("wiki_title", w["title"])
                 if w.get("image") and not q.get("image"):
                     q["image"] = w["image"]
         if not q.get("lat"):
             w2 = await wiki_geosearch(p["name"], destination, dest_lat, dest_lon)
             if w2.get("lat"):
                 q["lat"], q["lon"] = w2["lat"], w2["lon"]
+                if w2.get("title"):
+                    q.setdefault("wiki_title", w2["title"])
                 if w2.get("image") and not q.get("image"):
                     q["image"] = w2["image"]
         if not q.get("lat"):
             cands = await geocode(f"{p['name']}, {destination}", limit=1)
             if not cands:
                 cands = await geocode(p["name"], limit=1)
+            # a geocoder hit must carry the place's own name: "Gottigere Falls" must not borrow Chelavara Falls' pin
+            generic = {"the", "and", "of", "falls", "waterfall", "lake", "temple", "mandir", "wildlife", "sanctuary", "national", "park",
+                       "hills", "hill", "peak", "point", "view", "viewpoint", "camp", "beach", "fort", "palace", "museum", "garden",
+                       "valley", "river", "dam", "church", "road", "market", "snow", "cave", "caves", "island", "forest", "estate"}
+            dest_words = set(re.findall(r"[a-z]{3,}", destination.lower()))
+            own = {w for w in re.findall(r"[a-z]{4,}", p["name"].lower()) if w not in generic and w not in dest_words}
             for c in cands:
+                label = f"{c.get('name') or ''} {c.get('official_name') or ''} {(c.get('display_name') or '').split(',')[0]}".lower()
+                if own and not any(w in label for w in own):
+                    continue
                 if haversine_km(c["lat"], c["lon"], dest_lat, dest_lon) < 120:
                     q["lat"], q["lon"] = c["lat"], c["lon"]
                     break
@@ -313,9 +472,9 @@ async def enrich_places(destination: str, dest_lat: float, dest_lon: float, plac
             q["km_from_center"] = round(haversine_km(q["lat"], q["lon"], dest_lat, dest_lon), 1)
         if q.get("rating"):
             memory.save_rating(destination, p["name"], q["rating"], q.get("votes"), "holidify")
-        if not q.get("image"):
-            w = await wikipedia_summary(p["name"])
-            if w.get("image"):
+        if not q.get("image") or (p.get("wiki_title") and not q.get("description")):
+            w = await wikipedia_summary(p.get("wiki_title") or p["name"])
+            if w.get("image") and not q.get("image"):
                 q["image"] = w["image"]
             if w.get("extract") and not q.get("description"):
                 q["description"] = w["extract"]

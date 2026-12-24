@@ -86,7 +86,7 @@ FALLS = re.compile(r"\bfalls?\b|waterfall|jog\b|abbey|irupu|chelavara|meenmutty|
 _MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 HIGH_SEASON = [
     (re.compile(r"rohtang", re.I), range(5, 11)),
-    (re.compile(r"bhrigu lake|hampta|dass?h?aur lake|chandra ?ta?al|suraj ?tal|baralacha|kunzum|sach pass|beas kund|gaumukh|valley of flowers", re.I), range(6, 11)),
+    (re.compile(r"b(?:h?ri|hir)g?h?u lake|hampta|dass?h?aur lake|chandra ?ta?al|suraj ?tal|baralacha|kunzum|sach pass|beas kund|gaumukh|valley of flowers", re.I), range(6, 11)),
     (re.compile(r"zoji ?la", re.I), range(5, 12)),
     (re.compile(r"hemkund|kedarnath|badrinath|gangotri|yamunotri", re.I), range(5, 11)),
 ]
@@ -114,9 +114,14 @@ def apply_activity_seasons(places: list[dict], dest: dict, month: str | None, re
         desc = (p.get("description") or "")[:400].lower()
         p.pop("season_note", None)
         hs = next((ms for rx, ms in HIGH_SEASON if rx.search(p["name"])), None)
+        if hs is None and region == "hill_north" and (((p.get("elev") or 0) > 3800 and p.get("kind_wd") in ("lake", "pass", "valley", "mountain", "hill"))
+                                                     or p.get("trek_hint")):
+            hs = range(6, 11)  # snowbound high lakes/passes above a hill-station base: roughly June to October only
         if hs is not None and mi not in hs:
             p["closed_season"] = (f"{p['name']} is snowbound and closed to visitors in {_MONTH_NAMES[mi - 1]} "
                                   f"(open roughly {_MONTH_NAMES[hs[0] - 1]} to {_MONTH_NAMES[hs[-1] - 1]}).")
+        elif re.search(r"dudh ?sagar", p["name"], re.I) and mi in MONSOON:
+            p["closed_season"] = "The Dudhsagar forest jeep safari is shut in the monsoon (about June to early October)."
         elif coast and SEA.search(p["name"]) and mi in MONSOON:
             p["closed_season"] = "Sea activities (water sports, boat and island trips) are suspended in the monsoon, roughly June to September."
         elif coast and re.search(r"beach", p["name"], re.I) and mi in MONSOON:
@@ -202,7 +207,19 @@ def finish_place(p: dict) -> dict:
 
 
 _NAME_FILLER = re.compile(r"\b(the|shri|sri|shree|devi|mata|maa|temple|mandir|falls?|waterfalls?|lake|beach|fort|palace|museum|park|garden|"
-                          r"point|view ?point|peak|valley|hill|hills|church|basilica|mosque|masjid|dargah|monastery|gompa|road|market)\b", re.I)
+                          r"point|view ?point|peak|pass|valley|hill|hills|church|basilica|mosque|masjid|dargah|monastery|gompa|road|market|tso|tal)\b", re.I)
+
+
+_KIND_WORDS = {"falls": "falls", "fall": "falls", "waterfall": "falls", "waterfalls": "falls", "lake": "lake", "tso": "lake", "tal": "lake",
+               "beach": "beach", "fort": "fort", "palace": "palace", "temple": "temple", "mandir": "temple", "pass": "pass", "dam": "dam",
+               "museum": "museum", "park": "park", "garden": "park", "church": "church", "basilica": "church", "cathedral": "church",
+               "peak": "peak", "hill": "peak", "hills": "peak", "valley": "valley", "market": "market", "bazaar": "market",
+               "monastery": "monastery", "gompa": "monastery", "cave": "cave", "caves": "cave", "island": "island", "mosque": "mosque",
+               "masjid": "mosque", "dargah": "mosque", "sanctuary": "park", "camp": "camp", "springs": "springs", "spring": "springs"}
+
+
+def _kinds_in(name: str) -> set[str]:
+    return {_KIND_WORDS[w] for w in re.findall(r"[a-z]+", re.sub(r"\s*[,(].*$", "", name.lower())) if w in _KIND_WORDS}
 
 
 def same_place(a: str, b: str) -> bool:
@@ -213,16 +230,37 @@ def same_place(a: str, b: str) -> bool:
         x = re.sub(r"\s*[,(].*$", "", x.lower())
         return re.sub(r"[^a-z]", "", _NAME_FILLER.sub(" ", x))
 
+    ka, kb = _kinds_in(a), _kinds_in(b)
+    if ka and kb and not (ka & kb):
+        return False  # Pykara Falls and Pykara Lake, Sela Pass and Sela Lake are different stops
     ca, cb = core(a), core(b)
     if len(ca) < 4 or len(cb) < 4:
         return a.strip().lower() == b.strip().lower()
-    return ca == cb or SequenceMatcher(None, ca, cb).ratio() >= 0.84
+    if ca == cb or SequenceMatcher(None, ca, cb).ratio() >= 0.84:
+        return True
+    # Indian spellings drift: Bhrigu/Brighu, Talacauvery/Talakaveri
+    def ph(x: str) -> str:
+        x = x.replace("h", "").replace("c", "k").replace("v", "w").replace("y", "i").replace("au", "a").replace("ee", "i").replace("oo", "u")
+        return re.sub(r"(.)\1+", r"\1", x)
+    return SequenceMatcher(None, ph(ca), ph(cb)).ratio() >= 0.88
 
 
 def _similar(a: str, b: str) -> bool:
     wa = set(re.findall(r"[a-z]{4,}", a.lower()))
     wb = set(re.findall(r"[a-z]{4,}", b.lower()))
     return bool(wa and wb) and len(wa & wb) >= 0.5 * min(len(wa), len(wb))
+
+
+WD_TAG = {"waterfall": "waterfall", "temple": "culture", "monastery": "culture", "fort": "culture", "palace": "culture", "museum": "culture",
+          "church": "culture", "mosque": "culture", "tomb": "culture", "monument": "culture", "archaeological site": "culture",
+          "historic site": "culture", "religious building": "culture", "lake": "water", "beach": "water", "dam": "water", "island": "water",
+          "national park": "wildlife", "nature reserve": "wildlife", "protected area": "wildlife", "zoo": "wildlife",
+          "viewpoint": "viewpoint", "mountain": "viewpoint", "hill": "viewpoint", "pass": "viewpoint", "cape": "viewpoint",
+          "garden": "nature", "forest": "nature", "valley": "nature", "cave": "trek", "hot spring": "nature"}
+
+
+# AI lists sometimes name rivers, railways or whole regions; those aren't places to visit for an hour
+_NOT_A_SIGHT = re.compile(r"\b(river|railway|district|range|ranges|mountains|ghats|state|region)\s*$", re.I)
 
 
 def tags_for(name: str, desc: str = "") -> list[str]:
@@ -269,6 +307,10 @@ class DestinationScout(Agent):
 
         # attractions
         lst = await places_tool.holidify_list(dest_name, d.get("state"))
+        from_list = bool(lst)
+        from ..tools.season import region_key
+
+        reach = 200 if region_key(d) == "himalaya_high" else 70  # Leh -> Pangong is a day trip; Coorg -> Mysuru Palace is not
         ctx.log(self.name, f"Holidify: {len(lst)} attractions listed" if lst else "Holidify had no list; using Wikivoyage/LLM")
         wv = await places_tool.wikivoyage_sections(dest_name)
         trip["wikivoyage"] = wv
@@ -277,34 +319,79 @@ class DestinationScout(Agent):
             names: list[str] = []
             see = wv.get("see", "") + " " + wv.get("do", "")
             for m in re.finditer(r"\b([A-Z][a-zA-Z']+(?:\s+[A-Z][a-zA-Z']+){0,3}\s+(?:Falls|Lake|Dam|Peak|Fort|Temple|Palace|Beach|Caves?|Sanctuary|Hills?|Point|Park|Museum|Island|Garden|Viewpoint))\b", see):
+                generic = re.sub(r"\b(the|a|an|this|that|wildlife|national|state|government|botanical|old|new|main|big|small|famous|"
+                                 r"falls|lake|dam|peak|fort|temple|palace|beach|caves?|sanctuary|hills?|point|park|museum|island|garden|viewpoint)\b",
+                                 "", m.group(1).lower())
+                if not generic.strip():
+                    continue  # "The Wildlife Sanctuary", "National Park": no actual name
                 if m.group(1) not in names:
                     names.append(m.group(1))
             # Wikivoyage's regex picks obscure names (and misses "Old Manali", "Solang Valley"): the model's
-            # most-visited list goes first, Wikivoyage fills in after it
+            # most-visited list leads, but every AI name has to check out on the map (it sometimes adds places 100 km away)
             j = await self.ask(
                 "You are an Indian travel expert. Use the commonly used English names of places.",
-                f"List the 16 most-visited tourist attractions in and around {dest_name}, {d.get('state','India')} (within 60 km), most popular first, "
+                f"List the 16 most-visited tourist attractions that visitors staying in {dest_name}, {d.get('state','India')} see "
+                f"(in town or on day trips within about {min(reach, 80)} km; not other towns or whole districts), most popular first, "
                 f"as JSON {{\"places\":[{{\"name\":...,\"why\":...,\"hours\":2}}]}}. One entry per place: no spelling variants of the same place.",
                 tier="fast",
             )
             llm_names = [str(p["name"]) for p in (j or {}).get("places", []) if isinstance(p, dict) and p.get("name")]
-            names = llm_names + [n_ for n_ in names if n_ not in llm_names]
-            if len(llm_names) < 6:
-                trip["thin_places"] = True
-                ctx.log(self.name, "Attraction list is thin: Holidify is unreachable from this server and the AI is busy (free-tier rate limit). "
-                                   "Re-run research in ~15 minutes for a fuller list.", "warn")
-            uniq: list[str] = []
-            for n_ in names:
-                if not any(same_place(n_, u) for u in uniq):
-                    uniq.append(n_)
-            lst = [{"name": n, "url": None, "position": i + 1} for i, n in enumerate(uniq[:18])]
-        enriched = await places_tool.enrich_places(dest_name, d["lat"], d["lon"], lst, limit=18)
+            # Wikidata: every sight with a Wikipedia article nearby, with exact coordinates and photo, ranked by
+            # how many people read about it (a fair popularity signal when no review site is reachable)
+            wd = places_tool.rank_wikidata(await places_tool.wikidata_nearby(d["lat"], d["lon"], radius_km=40), d["lat"], d["lon"], dest_name)
+            ctx.log(self.name, f"Wikidata: {len(wd)} sights nearby, ranked by Wikipedia readership"
+                    + ("" if llm_names else " (AI list unavailable right now)"))
+            # one candidate per place; Wikidata's coordinates, photo and readership attach to the AI's common name
+            cands: list[dict] = []
+            for src, items in (("ai", [{"name": n_} for n_ in llm_names]), ("wikidata", wd), ("wikivoyage", [{"name": n_} for n_ in names])):
+                for c in items:
+                    if _NOT_A_SIGHT.search(c["name"]):
+                        continue
+                    hit = next((u for u in cands if same_place(c["name"], u["name"])), None)
+                    if hit is None:
+                        cands.append(dict(c, src=src))
+                    elif c.get("wikidata") and not hit.get("wikidata"):
+                        for k_ in ("lat", "lon", "wiki_title", "image", "pageviews", "kind_wd", "wikidata", "elev", "km_from_center"):
+                            if c.get(k_) is not None:
+                                hit.setdefault(k_, c[k_])
+                        hit["src"] += "+wikidata"
+            lst = [dict(u, url=None, position=i + 1) for i, u in enumerate(cands[:36])]
+        enriched = await places_tool.enrich_places(dest_name, d["lat"], d["lon"], lst, limit=20 if from_list else 36)
+        if not from_list:
+            enriched = await self._verify_fallback(enriched, dest_name, reach)
         for p in enriched:
             p["tags"] = tags_for(p["name"], p.get("description", ""))
-            p["hours_src"] = "holidify" if p.get("hours") else "default"
+            if p.get("trek_hint") and "trek" not in p["tags"]:
+                p["tags"].append("trek")
+            kw = WD_TAG.get(p.get("kind_wd") or "")
+            if kw and kw not in p["tags"]:
+                p["tags"] = [t for t in p["tags"] if t != "sightseeing"] + [kw]
+            if p.get("hours"):
+                p["hours_src"] = "holidify"
+            elif p.get("kind_wd") in places_tool.TYPE_HOURS:
+                p["hours"], p["hours_src"] = places_tool.TYPE_HOURS[p["kind_wd"]], "type"
+            else:
+                p["hours_src"] = "default"
             p.setdefault("hours", 2.0)
-        enriched = [p for p in enriched if p.get("lat")] + [p for p in enriched if not p.get("lat")]
+        seen_desc: set[str] = set()
+        kept: list[dict] = []
+        for p in enriched:
+            dk = re.sub(r"\W+", " ", (p.get("description") or "")[:120].lower()).strip()
+            if len(dk) > 40 and dk in seen_desc:
+                continue  # "Bhrigu Lake" (Wikivoyage) and "Brighu Lake" (Wikidata) resolve to the same article
+            if dk:
+                seen_desc.add(dk)
+            if p.get("kind_wd") in ("mountain", "hill"):
+                hts = [float(x.replace(",", "")) for x in re.findall(r"\b(\d{1,2},?\d{3})\s*(?:m\b|metres|meters)", p.get("description") or "")]
+                if hts and max(hts) > 3800:
+                    continue  # a climbing peak (Mount Friendship, 5,289 m), not a day out
+            kept.append(p)
+        enriched = [p for p in kept if p.get("lat")] + [p for p in kept if not p.get("lat")]
         trip["places"] = enriched
+        if sum(1 for p in enriched if p.get("lat")) < 8:
+            trip["thin_places"] = True
+            ctx.log(self.name, "Attraction list is short: the main listing site is unreachable from this server and the AI is busy "
+                               "(free-tier limit). Re-run research in ~15 minutes for a fuller list.", "warn")
         ctx.log(self.name, f"{sum(1 for p in enriched if p.get('rating'))} places have ratings, {sum(1 for p in enriched if p.get('lat'))} geolocated")
 
         # hero image + summary
@@ -319,6 +406,67 @@ class DestinationScout(Agent):
         trip["destination"]["images"] = [p["image"] for p in enriched if p.get("image")][:8]
         ctx.save()
         return {"places": len(enriched)}
+
+
+    async def _verify_fallback(self, enriched: list[dict], dest_name: str, reach: float) -> list[dict]:
+        """Without a listing site: keep places that are on the map within reach, give each a readership figure,
+        then take the AI's confirmed picks first (in its order), Wikidata's best-read sights next, Wikivoyage last."""
+        from difflib import SequenceMatcher
+
+        def alpha(x: str) -> str:
+            return re.sub(r"[^a-z]", "", x.lower())
+
+        dest_core = alpha(dest_name)
+        ok = []
+        for p in enriched:
+            if not p.get("lat") or (p.get("km_from_center") or 0) > reach:
+                continue
+            desc = (p.get("description") or "")[:300]
+            first = re.split(r"(?<=\.)\s", desc, maxsplit=1)[0].lower()
+            if p.get("kind_wd") == "valley" and re.search(r"\b(broad|wide|large)\b|\bregion\b|\bdistrict\b", first):
+                continue  # "Kullu Valley is a broad open valley": a region, not a stop
+            if p.get("kind_wd") in ("lake", "pass", "valley", "mountain", "hill") and not p.get("elev"):
+                hts = [float(x.replace(",", "")) for x in re.findall(r"\b(\d{1,2},?\d{3})\s*(?:m\b|metres|meters)", desc)]
+                if hts:
+                    p["elev"] = max(hts)  # lets the season rules see a 4,000 m trek lake
+            full = p.get("description") or ""
+            if (p.get("kind_wd") in ("lake", "pass") and re.search(r"\btrek", full, re.I)
+                    and ((p.get("elev") or 0) > 3500 or re.search(r"high[- ]altitude|high mountain pass|alpine", full, re.I))):
+                p["trek_hint"] = True  # Dehnasar Lake, Thamsar Pass: multi-day treks, not day stops
+                p["time_required"] = "2-3 days (trek)"
+            ok.append(p)
+        # one stop per spot: a second name pinned within ~120 m of a same-kind place is the same place
+        # ("Old Goa Cathedral" = Se Cathedral); an old-town site whose sights are already listed is dropped
+        kept: list[dict] = []
+        for p in ok:
+            kp = _kinds_in(p["name"]) | ({p["kind_wd"]} if p.get("kind_wd") else set())
+            twin = next((i for i, q in enumerate(kept) if haversine_km(p["lat"], p["lon"], q["lat"], q["lon"]) <= 0.12
+                         and kp & (_kinds_in(q["name"]) | ({q["kind_wd"]} if q.get("kind_wd") else set()))), None)
+            if twin is None:
+                kept.append(p)
+            elif p.get("wikidata") and not kept[twin].get("wikidata"):
+                kept[twin] = dict(p, src=kept[twin].get("src", "") + "+wikidata")  # keep the spot's rank, take the richer entry
+        ok = [p for p in kept if not (p.get("kind_wd") in ("archaeological site", "historic site")
+                                      and sum(1 for q in kept if q is not p and haversine_km(p["lat"], p["lon"], q["lat"], q["lon"]) <= 0.8) >= 2)]
+        need = []
+        for p in ok:
+            t = p.get("wiki_title")
+            if p.get("pageviews") is not None or not t:
+                continue
+            head = alpha(re.sub(r",.*$", "", t))
+            if head == dest_core:
+                continue  # "Old Manali" resolves to the Manali town article: its readership is the town's
+            if same_place(p["name"], t) or SequenceMatcher(None, alpha(p["name"]), head).ratio() >= 0.6:
+                need.append(p)
+        pv = await places_tool.wiki_pageviews([p["wiki_title"] for p in need])
+        for p in need:
+            p["pageviews"] = pv.get(p["wiki_title"])
+        ai = [p for p in ok if str(p.get("src", "")).startswith("ai")][:14]
+        rest = [p for p in ok if not str(p.get("src", "")).startswith("ai")]
+        out = (ai + rest)[:20]
+        for i, p in enumerate(out):
+            p["position"] = i + 1
+        return out
 
 
 class ReviewAnalyst(Agent):
@@ -384,11 +532,16 @@ class ReviewAnalyst(Agent):
         # per-place heuristic score first (always available)
         places = trip["places"]
         maxv = max([p.get("votes") or 0 for p in places] + [1])
+        maxpv = max([p.get("pageviews") or 0 for p in places] + [1])
         for p in places:
             r = p.get("rating")
             if r:
                 pop = math.log1p(p.get("votes") or 0) / math.log1p(maxv)
                 score = (r / 5) * 7.5 + pop * 2.5
+            elif p.get("pageviews") and maxpv > 100:
+                # most-read sight ~8, obscure ones ~5; the AI's list position nudges it
+                pop = math.log1p(p["pageviews"]) / math.log1p(maxpv)
+                score = 5.0 + 3.0 * pop - 0.03 * min(p.get("position") or 10, 20)
             else:
                 score = max(4.0, 8.0 - 0.25 * (p.get("position") or 10))
             p["score"] = round(score, 1)
@@ -397,7 +550,10 @@ class ReviewAnalyst(Agent):
         # LLM pass: refine scores, tags, tips, warnings using the corpus
         snippets = "\n".join(f"- {t[:350]}" for t in texts if t)[:9000]
         plist = "\n".join(
-            f"{i+1}. {p['name']} (holidify {p.get('rating','?')}/5 from {p.get('votes','?')} votes; {p.get('km_from_center','?')} km from centre; timings {p.get('timings','?')}; fee {p.get('entry_fee','?')})"
+            f"{i+1}. {p['name']} ("
+            + (f"holidify {p['rating']}/5 from {p.get('votes','?')} votes" if p.get("rating")
+               else f"{p['pageviews']} Wikipedia reads in 60 days" if p.get("pageviews") else "no rating")
+            + f"; {p.get('km_from_center','?')} km from centre; timings {p.get('timings','?')}; fee {p.get('entry_fee','?')})"
             for i, p in enumerate(places)
         )
         j = await self.ask(

@@ -202,3 +202,31 @@ def food_cost(tier: str, days: int, travellers: int, dest: str, *, mult: float =
     pd, basis = memory.blend("price", f"food:{dest.lower()}:{tier}", FOOD_PER_DAY[tier] * ci)
     pd *= mult
     return {"tier": tier, "per_person_day": int(pd), "total": int(pd * days * travellers), "basis": basis}
+
+
+
+# Paid add-ons the listings leave out (approximate; checked against several 2025 sources).
+# per_vehicle + seats: split across the group; group: charged once per trip even if several places need it.
+PLACE_EXTRAS = [
+    (re.compile(r"\bmandal ?patt?i\b", re.I), {"per_vehicle": 2000, "seats": 6,
+     "label": "Hired jeep from the Abbey Falls road junction: about ₹2,000 per jeep (up to 6), the last rough stretch is jeep-only."}),
+    (re.compile(r"\bdudh ?sagar\b", re.I), {"pp": 650,
+     "label": "Forest jeep from Kulem: about ₹650 per person with forest entry and the compulsory life jacket."}),
+    (re.compile(r"\b(?:nubra|pangong|khardung|tso ?moriri|tso ?kar|turtuk|hanle|chang ?la|diskit|hunder)\b", re.I), {"pp": 400, "per_day_pp": 20, "group": "ladakh",
+     "label": "Ladakh environment fee: about ₹400 per person once, plus ₹20 per person per day (pay online at lahdclehpermit.in, carry printouts)."}),
+    (re.compile(r"\bgulmarg gondola|\bgondola\b.*\bgulmarg\b", re.I), {"pp": 810,
+     "label": "Gondola phase 1: about ₹810 per person (phase 2 is about ₹1,010 more); book online early in season."}),
+]
+
+
+def place_extra(name: str, travellers: int, days: int = 1) -> dict | None:
+    """Per-person extra cost for a place, with the reason, or None."""
+    for rx, x in PLACE_EXTRAS:
+        if rx.search(name or ""):
+            n = max(1, int(travellers or 1))
+            if x.get("per_vehicle"):
+                pp = x["per_vehicle"] * -(-n // x["seats"]) / n
+            else:
+                pp = x.get("pp", 0) + x.get("per_day_pp", 0) * max(1, days)
+            return {"inr_pp": int(round(pp / 10.0) * 10), "label": x["label"], "group": x.get("group")}
+    return None

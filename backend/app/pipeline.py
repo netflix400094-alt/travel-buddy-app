@@ -123,10 +123,18 @@ def reconcile(trip: dict) -> dict:
     travel = sum((l.get("cost") or 0) for l in op.get("legs", []) if l.get("mode") != "local")
     local = sum((l.get("cost") or 0) for l in op.get("legs", []) if l.get("mode") == "local")
     fees = 0
+    extras = 0
+    groups: set[str] = set()
     for d in (trip.get("itinerary") or {}).get("days", []):
         for it in d["items"]:
             if it.get("kind") == "place" and it.get("entry_fee_inr"):
                 fees += int(it["entry_fee_inr"]) * n
+            x = it.get("extra") if it.get("kind") == "place" else None
+            if x and x.get("inr_pp") and not (x.get("group") and x["group"] in groups):
+                extras += int(x["inr_pp"]) * n
+                if x.get("group"):
+                    groups.add(x["group"])
+    fees += extras
     stay = ((trip.get("stay") or {}).get("recommended") or {}).get("total", 0)
     food = ((trip.get("food") or {}).get("recommended") or {}).get("total", 0)
     alloc = trip.get("allocation") or {}
@@ -135,7 +143,7 @@ def reconcile(trip: dict) -> dict:
     rows = [{"key": k, "planned": v, "allocated": int(alloc.get(k, 0)), "diff": int(v - alloc.get(k, 0))} for k, v in planned.items()]
     core = planned["travel"] + planned["stay"] + planned["food"] + planned["local"]
     out = {"rows": rows, "core_total": core, "with_extras": core + planned["shopping"] + planned["buffer"],
-           "budget": int(trip.get("budget") or 0), "entry_fees": fees, "per_person": int(core / n)}
+           "budget": int(trip.get("budget") or 0), "entry_fees": fees, "extras": extras, "per_person": int(core / n)}
     out["over_by"] = max(0, out["with_extras"] - out["budget"]) if out["budget"] else 0
     trip["cost_check"] = out
     trip["estimate_total"] = core

@@ -440,6 +440,7 @@ class ItineraryArchitect(Agent):
                         "timings": p.get("timings"),
                         "entry_fee": p.get("entry_fee"),
                         "entry_fee_inr": p.get("entry_fee_inr"),
+                        "extra": fares_tool.place_extra(p["name"], int(trip.get("travellers") or 1), int(trip.get("days") or 1)),
                         "best_time": p.get("best_time"),
                         "season_note": p.get("season_note"),
                         "image": p.get("image"),

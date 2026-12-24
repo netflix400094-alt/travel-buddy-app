@@ -152,7 +152,7 @@ function CostCheck({ cc, n }: { cc: any; n: number }) {
             </div>
           ))}
         </div>
-        <div className="mt-4 text-xs text-mist">Planned spend for transport, stay, food and local is <b className="text-fog">{inr(cc.core_total)}</b> ({inr(cc.per_person)} per person){cc.entry_fees ? `, including ${inr(cc.entry_fees)} of entry tickets` : ''}. Thin bar = planned, wide bar = your allocation.{over ? ' To close the gap: travel midweek, share a room instead of dorm beds, or drop one paid attraction.' : ''}</div>
+        <div className="mt-4 text-xs text-mist">Planned spend for transport, stay, food and local is <b className="text-fog">{inr(cc.core_total)}</b> ({inr(cc.per_person)} per person){cc.entry_fees ? `, including ${inr(cc.entry_fees)} of entry tickets${cc.extras ? `, jeeps and permits` : ''}` : ''}. Thin bar = planned, wide bar = your allocation.{over ? ' To close the gap: travel midweek, share a room instead of dorm beds, or drop one paid attraction.' : ''}</div>
       </Card>
     </Section>
   )
