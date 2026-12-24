@@ -222,6 +222,36 @@ def _kinds_in(name: str) -> set[str]:
     return {_KIND_WORDS[w] for w in re.findall(r"[a-z]+", re.sub(r"\s*[,(].*$", "", name.lower())) if w in _KIND_WORDS}
 
 
+_COMMON = {"the", "and", "falls", "waterfall", "temple", "mandir", "wildlife", "sanctuary", "national", "hills", "point", "viewpoint",
+           "beach", "palace", "museum", "garden", "gardens", "valley", "river", "church", "market", "island", "forest", "estate",
+           "basilica", "cathedral", "monastery", "botanical", "conception", "immaculate", "sacred", "heart", "jesus", "saint", "francis",
+           "government", "little", "great", "golden", "summer", "winter", "water", "nature", "heritage", "village", "lighthouse",
+           "biological", "zoological", "memorial", "statue", "darwaza", "gateway", "mandapa", "mandapam", "gurudwara", "gurdwara",
+           "square", "circle", "street", "colony", "mahadev", "mahadeva", "krishna", "ganesh", "ganesha", "hanuman", "vishnu",
+           "venkateswara", "narasimha", "lakshmi", "murugan", "ayyappa", "jagannath", "subramanya", "shankar", "mahakal", "bhairav",
+           "parvati", "swamy", "ashram", "mission", "shrine", "tower", "tombs", "observatory"}
+_FACILITY = {"factory", "nunnery", "boat", "boathouse", "house", "sports", "show", "centre", "center", "cruise", "club", "cafe", "shop",
+             "shopping", "station", "railway", "ropeway", "cable", "gondola", "farm", "plantation", "zoo", "aquarium", "museum", "gallery",
+             "school", "college", "hotel", "resort", "camp", "market", "park", "trek", "dam", "tunnel", "bridge", "seminary", "convent",
+             "university", "hospital", "nunnery", "fort", "palace", "temple", "church", "mosque", "masjid", "monastery", "falls", "lake"}
+
+
+def near_duplicate(a: dict, b: dict, dest: str) -> bool:
+    """'Seaside Promenade' / 'Promenade Beach' 600 m apart are the same walk: they share a distinctive word, nothing in
+    their names says they are different kinds of place (beach vs market, peak vs tea factory), and they're on one spot."""
+    if not (a.get("lat") and b.get("lat")) or haversine_km(a["lat"], a["lon"], b["lat"], b["lon"]) > 0.8:
+        return False
+    wa = set(re.findall(r"[a-z]+", re.sub(r"\s*[,(].*$", "", a["name"].lower())))
+    wb = set(re.findall(r"[a-z]+", re.sub(r"\s*[,(].*$", "", b["name"].lower())))
+    if (wa & _FACILITY) != (wb & _FACILITY):
+        return False
+    ka, kb = _kinds_in(a["name"]), _kinds_in(b["name"])
+    if ka and kb and not ka & kb:
+        return False
+    dw = set(re.findall(r"[a-z]+", dest.lower()))
+    return bool({w for w in wa & wb if len(w) >= 6 and w not in _COMMON and w not in _KIND_WORDS and w not in dw})
+
+
 def same_place(a: str, b: str) -> bool:
     """'Hadimba Temple' / 'Hidimba Temple' / 'Hadimba Devi Temple' are one place."""
     from difflib import SequenceMatcher
@@ -629,7 +659,7 @@ class ReviewAnalyst(Agent):
             ctx.log(self.name, "Heuristic scoring (no LLM): ratings × popularity")
         kept: list[dict] = []
         for p in places:  # the model sometimes flags its own duplicates; names can differ only in spelling
-            if "duplicate" in (p.get("tags") or []) or any(same_place(p["name"], k["name"]) for k in kept):
+            if "duplicate" in (p.get("tags") or []) or any(same_place(p["name"], k["name"]) or near_duplicate(p, k, dest) for k in kept):
                 continue
             kept.append(p)
         places[:] = kept

@@ -244,6 +244,27 @@ async def wikipedia_summary(title: str) -> dict:
     }
 
 
+_ALIASES = [{"pondicherry", "puducherry", "pondy"}, {"bangalore", "bengaluru"}, {"mysore", "mysuru"}, {"ooty", "udhagamandalam", "ootacamund"},
+            {"coorg", "kodagu", "madikeri"}, {"calcutta", "kolkata"}, {"bombay", "mumbai"}, {"madras", "chennai"},
+            {"trivandrum", "thiruvananthapuram"}, {"varanasi", "benares", "banaras", "kashi"}, {"gurgaon", "gurugram"}, {"leh", "ladakh"},
+            {"cochin", "kochi"}, {"alleppey", "alappuzha"}, {"darjeeling", "darjiling"}, {"manali", "kullu"}]
+
+
+def _article_is_here(w: dict, name: str, destination: str, dlat: float, dlon: float) -> bool:
+    """An article found by a bare name must be about a place near this destination, not a namesake elsewhere."""
+    dest_l = destination.lower().strip()
+    if (w.get("title") or "").lower() == dest_l and name.lower().strip() != dest_l:
+        return False  # "Varanasi Museum" redirected to the city's own article
+    if w.get("lat") is not None and w.get("lon") is not None:
+        return haversine_km(w["lat"], w["lon"], dlat, dlon) < 120
+    words = set(re.findall(r"[a-z]{3,}", dest_l))
+    for grp in _ALIASES:
+        if words & grp:
+            words |= grp
+    text = f"{w.get('extract') or ''} {w.get('description') or ''}".lower()
+    return any(re.search(rf"\b{re.escape(x)}\b", text) for x in words)
+
+
 async def wiki_search_summary(query: str) -> dict:
     """Best-matching article intro + image via Wikipedia search (for names that are disambiguation pages)."""
     j = await http.get_json(
@@ -317,7 +338,10 @@ async def _sparql(query: str, *, ttl: int) -> list[dict]:
                 wait = 5.0
             await asyncio.sleep(min(max(wait, 2.0), 15.0))
             continue
-        if r is None or r.status_code != 200:
+        if r is None or r.status_code >= 500:  # a timeout or a busy server is usually gone on the second try
+            await asyncio.sleep(2.0)
+            continue
+        if r.status_code != 200:
             return []
         try:
             return r.json()["results"]["bindings"]
@@ -475,7 +499,9 @@ async def enrich_places(destination: str, dest_lat: float, dest_lon: float, plac
         if q.get("rating"):
             memory.save_rating(destination, p["name"], q["rating"], q.get("votes"), "holidify")
         if not q.get("image") or (p.get("wiki_title") and not q.get("description")):
-            w = await wikipedia_summary(p.get("wiki_title") or p["name"])
+            w = await wikipedia_summary(q.get("wiki_title") or p["name"])
+            if w and not q.get("wiki_title") and not _article_is_here(w, p["name"], destination, dest_lat, dest_lon):
+                w = {}  # "White Town" -> a singer's biography, "French Quarter" -> New Orleans
             if w.get("image") and not q.get("image"):
                 q["image"] = w["image"]
             if w.get("extract") and not q.get("description"):
