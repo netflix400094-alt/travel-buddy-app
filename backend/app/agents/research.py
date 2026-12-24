@@ -268,6 +268,22 @@ WD_TAG = {"waterfall": "waterfall", "temple": "culture", "monastery": "culture",
 _NOT_A_SIGHT = re.compile(r"\b(river|railway|district|range|ranges|mountains|ghats|state|region)\s*$", re.I)
 
 
+_KIND_HOURS = {"falls": 1.5, "lake": 1.5, "beach": 2.0, "fort": 1.5, "palace": 1.5, "temple": 1.0, "pass": 3.0, "dam": 1.0, "museum": 1.5,
+               "park": 1.5, "church": 0.75, "peak": 2.0, "valley": 2.5, "market": 1.5, "monastery": 1.5, "cave": 1.5, "island": 2.0,
+               "mosque": 0.75, "camp": 2.5, "springs": 1.5}
+
+
+def typical_hours(p: dict) -> float | None:
+    """How long people usually spend at this kind of place (Wikidata kind first, else the name's kind word)."""
+    from ..tools.places import TYPE_HOURS
+
+    jeep = 1.0 if re.search(r"dudh ?sagar|mandal ?patt?i", p.get("name") or "", re.I) else 0.0  # the forest jeep ride is part of the visit
+    if p.get("kind_wd") in TYPE_HOURS and p["kind_wd"] != "attraction":
+        return TYPE_HOURS[p["kind_wd"]] + jeep
+    ks = [_KIND_HOURS[k] for k in _kinds_in(p.get("name") or "") if k in _KIND_HOURS]
+    return max(ks) + jeep if ks else None
+
+
 def tags_for(name: str, desc: str = "") -> list[str]:
     low = f"{name} {desc[:200]}".lower()
     tags = [t for t, words in TAG_WORDS.items() if any(w in low for w in words)]
@@ -621,6 +637,10 @@ class ReviewAnalyst(Agent):
             finish_place(p)
         for p in places:  # a visit is 30 min to 4.5 h; only long treks get up to 6 h
             cap = 6.0 if "trek" in (p.get("tags") or []) else (3.0 if p.get("hours_src") == "ai" else 4.5)  # AI guesses run long
+            if p.get("hours_src") == "ai" and "trek" not in (p.get("tags") or []):
+                typ = typical_hours(p)
+                if typ:
+                    cap = min(cap, max(typ * 1.6, typ + 0.5))  # the AI gives a church or a fort 3 h
             try:
                 p["hours"] = round(min(max(float(p.get("hours") or 2.0), 0.5), cap), 2)
             except Exception:  # noqa: BLE001

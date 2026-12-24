@@ -169,6 +169,9 @@ def _evening_ok(p: dict) -> bool:
         return False  # after dark, stay close to base (unlit ghat/forest roads)
     if tags & {"trek", "waterfall", "wildlife", "viewpoint"} and not tags & {"water", "market"}:
         return False
+    if (re.search(r"\b(lake|dam|reservoir|sagar|tal|falls)\b", p.get("name") or "", re.I) and (p.get("_r") or 0) > 2.5
+            and not re.search(r"beach|promenade|boat|cruise|light|musical|fountain", p.get("name") or "", re.I)):
+        return False  # an out-of-town reservoir after dark is just a dark road (Kamraj Sagar at 8 PM)
     if not tags & {"water", "market", "culture", "sightseeing"}:
         return False
     w = p.get("_win") or []
@@ -186,6 +189,11 @@ def _day_title(items: list[dict]) -> str:
         if len(top) == 2:
             break
     return " & ".join(top) if top else "Exploring"
+
+
+# day-grouping strategy (tuned on saved trips with a scoring harness: places kept vs km, empty and zig-zag days)
+# 2026-12-25 on 6 saved trips: units + jump = 480 vs 450 for the old sweep; town and capacity made it worse
+PLAN_OPTS = {"units": True, "town": False, "capacity": False, "jump": True, "coherent": True}
 
 
 class ItineraryArchitect(Agent):
@@ -242,6 +250,8 @@ class ItineraryArchitect(Agent):
             p["_hours"] = float(p.get("hours") or 2.0)
             p["_r"] = haversine_km(base[0], base[1], p["lat"], p["lon"])
             p["_win"] = _windows_for(p.get("timings"), month_i)
+            if p["_win"] and sum(c - o for o, c in p["_win"]) < min(1.0, p["_hours"] * 0.5):
+                p["_win"] = []  # "inner chamber meditation 9:35-10:05" is one event's slot, not the opening hours
             if not p["_win"] and re.search(r"cruise", p["name"], re.I):
                 p["_win"] = [(17.0, 20.5)]  # river cruises sail around sunset
             if not p["_win"]:
@@ -267,24 +277,90 @@ class ItineraryArchitect(Agent):
         chosen = pool[:n_target]
         leftover = pool[n_target:]
 
-        # angular sweep around the base, then split into `days` contiguous groups balanced by load
-        chosen.sort(key=lambda p: p["_bearing"])
-        if len(chosen) > 1:
-            gaps = [((chosen[(i + 1) % len(chosen)]["_bearing"] - chosen[i]["_bearing"]) % 360, i) for i in range(len(chosen))]
+        # places a short walk/ride apart (Old Goa's churches, Leh's palace and stupa) travel as one unit, so a
+        # day never visits half a cluster and comes back for the rest tomorrow
+        # in-town places (within ~4 km) fit on any day: they don't steer the sweep, they top up the lightest days
+        town = [p for p in chosen if p["_r"] <= 4.0] if PLAN_OPTS["town"] and len(chosen) > days * 2 else []
+        units: list[list[dict]] = []
+        for p in sorted([q for q in chosen if not any(q is t_ for t_ in town)], key=lambda p: p["_r"]):
+            near = [u for u in units if PLAN_OPTS["units"] and any(haversine_km(p["lat"], p["lon"], q["lat"], q["lon"]) <= 1.5 for q in u)]
+            if near:
+                merged = [q for u in near for q in u] + [p]
+                units = [u for u in units if not any(u is n for n in near)] + [merged]
+            else:
+                units.append([p])
+
+        def unit_load(u: list[dict]) -> float:
+            r = min(q["_r"] for q in u)
+            rf = max(q["_rf"] for q in u)
+            return sum(q["_hours"] for q in u) + 0.25 * (len(u) - 1) + r * rf / 1.3 * 2 / speed
+
+        total_load = sum(unit_load(u) for u in units) or 1
+        per = total_load / days
+        # a unit too big for one day is split back into single places
+        flat: list[list[dict]] = []
+        for u in units:
+            flat.extend([[q] for q in u] if len(u) > 1 and unit_load(u) > per * 1.3 else [u])
+        units = flat
+
+        def ubear(u: list[dict]) -> float:
+            lat = sum(q["lat"] for q in u) / len(u)
+            lon = sum(q["lon"] for q in u) / len(u)
+            return bearing_deg(base[0], base[1], lat, lon)
+
+        # angular sweep of the units around the base, cut at the widest empty sector, then split into
+        # `days` contiguous groups balanced by load
+        units.sort(key=ubear)
+        if len(units) > 1:
+            gaps = [((ubear(units[(i + 1) % len(units)]) - ubear(units[i])) % 360, i) for i in range(len(units))]
             _, cut = max(gaps)
-            chosen = chosen[cut + 1 :] + chosen[: cut + 1]
-        total_load = sum(p["_hours"] + p["_r"] * p["_rf"] / 1.3 * 2 / speed for p in chosen) or 1
-        groups: list[list[dict]] = [[] for _ in range(days)]
+            units = units[cut + 1 :] + units[: cut + 1]
+        # hours each day really has: the arrival day starts late, the last day ends at the journey home
+        ns_ = max(sunrise + 2.0, 8.5)
+
+        def cap_of(di: int) -> float:
+            if di == 0 and acclimatise:
+                return 0.0
+            t0 = ns_ + (1.0 if di == 0 and arr_win is None else 0.0)
+            if di == 0 and arr_win is not None:
+                t0 = max(ns_ - 0.5, arr_win + 1.5)
+            end = sunset + 0.75
+            if di == days - 1 and days > 1:
+                end = min(end, leave_win - 0.75) if leave_win is not None else 14.0
+            return max(0.5, end - t0 - 1.25)  # minus meals and breaks
+
+        caps = [cap_of(i) for i in range(days)] if PLAN_OPTS["capacity"] else [0.0 if (i == 0 and acclimatise) else 8.0 for i in range(days)]
+        active = [i for i in range(days) if caps[i] > 0.25] or [days - 1]
+        n_groups = len(active)
+        per = total_load / n_groups
+        gs: list[list[dict]] = [[] for _ in range(n_groups)]
         gi = 0
         acc = 0.0
-        per = total_load / days
-        for p in chosen:
-            load = p["_hours"] + p["_r"] * p["_rf"] / 1.3 * 2 / speed
-            if acc + load > per * 1.15 and gi < days - 1 and groups[gi]:
-                gi += 1
+        prev_b = None
+        for u in units:
+            load = unit_load(u)
+            b = ubear(u)
+            jump = PLAN_OPTS["jump"] and prev_b is not None and min((b - prev_b) % 360, (prev_b - b) % 360) > 75
+            if gi < n_groups - 1 and gs[gi] and (acc + load > per * 1.15 or (jump and acc >= per * 0.4)):
+                gi += 1  # full, or the next unit is off in another direction (south Goa after the Aguada coast)
                 acc = 0.0
-            groups[gi].append(p)
+            gs[gi].extend(u)
             acc += load
+            prev_b = b
+        # the lightest group goes to the shortest day
+        gload = [sum(q["_hours"] for q in g) + 2 * max([q["_r"] for q in g] or [0]) / speed for g in gs]
+        groups: list[list[dict]] = [[] for _ in range(days)]
+        if PLAN_OPTS["capacity"]:
+            for k, di_ in zip(sorted(range(n_groups), key=lambda k: gload[k]), sorted(active, key=lambda i: caps[i])):
+                groups[di_] = gs[k]
+        else:
+            for k, di_ in enumerate(active):
+                groups[di_] = gs[k]
+        loads = [sum(unit_load([q]) for q in g) for g in groups]
+        for p in sorted(town, key=lambda p: -p["_hours"]):
+            di_ = max(active, key=lambda i: (caps[i] - loads[i], -i))  # the day with the most room left
+            groups[di_].append(p)
+            loads[di_] += p["_hours"] + 0.3
 
         def nn_order(items: list[dict]) -> list[dict]:
             if not items:
@@ -502,9 +578,18 @@ class ItineraryArchitect(Agent):
                     best = r
             return best
 
+        rescued = {id(p) for r in results for p in r["dropped"]}
+
+        def off_course(di: int, p: dict) -> bool:
+            """An extra south-Goa beach doesn't belong on the north-Goa forts day: it stays optional instead.
+            (Places the first pass had to drop are still rescued into any day that fits.)"""
+            return PLAN_OPTS["coherent"] and id(p) not in rescued and bool(results[di]["done"]) and centroid_dist(di, p) > 18 and p["_r"] > 8
+
         for p in pending:
             placed = False
             for di in sorted(range(days), key=lambda d_: centroid_dist(d_, p)):
+                if off_course(di, p):
+                    continue
                 r = best_insert(di, results[di]["done"], p)
                 if r is not None:
                     results[di] = r
@@ -514,14 +599,14 @@ class ItineraryArchitect(Agent):
                 # swap out a clearly weaker place if that makes room
                 for di in sorted(range(days), key=lambda d_: centroid_dist(d_, p)):
                     weak = [x for x in results[di]["done"] if (x.get("score") or 0) <= (p.get("score") or 0) - 0.3]
-                    if not weak:
-                        continue
-                    w = min(weak, key=lambda x: x.get("score") or 0)
-                    r = best_insert(di, [x for x in results[di]["done"] if x is not w], p)
-                    if r is not None:
-                        results[di] = r
-                        optional.append(w)
-                        placed = True
+                    for w in sorted(weak, key=lambda x: x.get("score") or 0)[:4]:  # weakest first; the weakest may not free enough time
+                        r = best_insert(di, [x for x in results[di]["done"] if x is not w], p)
+                        if r is not None:
+                            results[di] = r
+                            optional.append(w)
+                            placed = True
+                            break
+                    if placed:
                         break
             if not placed:
                 optional.append(p)
@@ -533,7 +618,7 @@ class ItineraryArchitect(Agent):
             for p in sorted(spare_pool, key=lambda p: (centroid_dist(di, p), -(p.get("score") or 0))):
                 if results[di]["idle"] < 1.25:
                     break
-                if id(p) in {id(x) for r in results for x in r["done"]}:
+                if id(p) in {id(x) for r in results for x in r["done"]} or off_course(di, p):
                     continue
                 r = best_insert(di, results[di]["done"], p)
                 if r is not None:
