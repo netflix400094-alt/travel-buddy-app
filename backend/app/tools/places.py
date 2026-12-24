@@ -465,6 +465,8 @@ async def enrich_places(destination: str, dest_lat: float, dest_lon: float, plac
                 label = f"{c.get('name') or ''} {c.get('official_name') or ''} {(c.get('display_name') or '').split(',')[0]}".lower()
                 if own and not any(w in label for w in own):
                     continue
+                if c.get("type") in ("administrative", "county", "state_district", "state", "city_district") and set(re.findall(r"[a-z]+", p["name"].lower())) & generic:
+                    continue  # a sight named after a taluka resolves to the taluka's centre, not the sight
                 if haversine_km(c["lat"], c["lon"], dest_lat, dest_lon) < 120:
                     q["lat"], q["lon"] = c["lat"], c["lon"]
                     break

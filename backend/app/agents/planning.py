@@ -89,6 +89,20 @@ def _closed_days(p: dict) -> set[int]:
         out.add(_DOW[m.group(1)])
     for m in re.finditer(r"(mon|tue|wed|thu|fri|sat|sun)[a-z]*s?\s*(?:\(|-|:)?\s*closed", txt):
         out.add(_DOW[m.group(1)])
+    name = (p.get("name") or "").lower()
+    only = None
+    if re.search(r"anjuna flea", name):
+        only = 2  # Anjuna flea market: Wednesdays (season)
+    elif re.search(r"arpora|ingo'?s|mackie'?s|saturday night", name):
+        only = 5  # Goa's night bazaars: Saturday evenings
+    else:
+        m = re.search(r"\b(mon|tue|wed|thu|fri|sat|sun)[a-z]*day\b[^.]{0,20}\b(market|bazaar|haat)", name)
+        if not m and re.search(r"market|bazaar|haat", name):
+            m = re.search(r"(?:held|runs|open|only)\s+(?:only\s+)?(?:on\s+|every\s+)(mon|tue|wed|thu|fri|sat|sun)[a-z]*days?\b", txt)
+        if m:
+            only = _DOW[m.group(1)]
+    if only is not None:
+        return {d for d in range(7) if d != only}
     return out if len(out) < 7 else set()
 
 

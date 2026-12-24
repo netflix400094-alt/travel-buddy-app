@@ -21,7 +21,7 @@ export function TripsList({ open }: { open: (id: string) => void }) {
             <button onClick={e => { e.stopPropagation(); remove(t.id) }} title="Delete trip" className="absolute top-3 right-3 p-1.5 rounded-lg text-mist/60 hover:text-ember hover:bg-white/5 opacity-60 group-hover:opacity-100"><Trash2 className="h-4 w-4" /></button>
             <div className="display text-xl pr-8">{t.origin || '…'} → {t.destination || '…'}</div>
             <div className="text-xs text-mist mt-1">{t.days ? `${t.days} days · ` : ''}{t.budget ? inr(t.budget) + ' · ' : ''}{new Date(t.updated * 1000).toLocaleString()}</div>
-            <Chip className="mt-2">{t.stage}</Chip>
+            <Chip className="mt-2">{t.stage}</Chip>{t.on_device && <Chip tone="teal" className="mt-2 ml-1">saved on this device</Chip>}
           </Card>
         ))}
       </div>

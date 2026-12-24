@@ -238,6 +238,11 @@ def same_place(a: str, b: str) -> bool:
         return a.strip().lower() == b.strip().lower()
     if ca == cb or SequenceMatcher(None, ca, cb).ratio() >= 0.84:
         return True
+    wa = set(re.findall(r"[a-z]+", _NAME_FILLER.sub(" ", re.sub(r"\s*[,(].*$", "", a.lower()))))
+    wb = set(re.findall(r"[a-z]+", _NAME_FILLER.sub(" ", re.sub(r"\s*[,(].*$", "", b.lower()))))
+    short, long_ = (wa, wb) if len("".join(wa)) <= len("".join(wb)) else (wb, wa)
+    if short and short < long_ and len("".join(short)) >= 8:
+        return True
     # Indian spellings drift: Bhrigu/Brighu, Talacauvery/Talakaveri
     def ph(x: str) -> str:
         x = x.replace("h", "").replace("c", "k").replace("v", "w").replace("y", "i").replace("au", "a").replace("ee", "i").replace("oo", "u")

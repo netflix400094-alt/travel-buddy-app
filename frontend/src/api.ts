@@ -2,6 +2,8 @@
 // that every agent adds to, and the UI renders whatever is present.
 export type Trip = Record<string, any>
 
+import * as backup from './backup'
+
 async function j<T>(res: Response): Promise<T> {
   if (res.status === 401) window.dispatchEvent(new Event('tb:locked'))
   if (!res.ok) {
@@ -18,11 +20,26 @@ const post = (url: string, body: unknown, method = 'POST') =>
 export const api = {
   health: () => fetch('/api/health').then(j<any>),
   agents: () => fetch('/api/agents').then(j<any>),
-  trips: () => fetch('/api/trips').then(j<any[]>),
-  trip: (id: string) => fetch(`/api/trip/${id}`).then(j<Trip>),
+  trips: async () => {
+    // the server's list plus trips this device still holds but the (restarted) server lost
+    const server = await fetch('/api/trips').then(j<any[]>)
+    const have = new Set(server.map(t => t.id))
+    const local = backup.index().filter(m => !have.has(m.id)).map(m => ({ ...m, on_device: true }))
+    return [...server, ...local].sort((a, b) => (b.updated || 0) - (a.updated || 0))
+  },
+  trip: async (id: string) => {
+    let r = await fetch(`/api/trip/${id}`)
+    if (r.status === 404) {
+      const copy = backup.load(id)
+      if (copy && (await post(`/api/trip/${id}/restore`, copy)).ok) r = await fetch(`/api/trip/${id}`)
+    }
+    const t = await j<Trip>(r)
+    backup.save(t)
+    return t
+  },
   create: (body: { origin: string; destination: string; travellers: number; gender: string; style: string; start_date?: string; home?: string }) =>
     post('/api/trip', body).then(j<{ id: string }>),
-  remove: (id: string) => fetch(`/api/trip/${id}`, { method: 'DELETE' }).then(j<any>),
+  remove: (id: string) => { backup.drop(id); return fetch(`/api/trip/${id}`, { method: 'DELETE' }).then(r => (r.status === 404 ? { ok: true } : j<any>(r))) },
   research: (id: string) => post(`/api/trip/${id}/research`, {}).then(j<any>),
   days: (id: string, days: number, start_date: string) => post(`/api/trip/${id}/days`, { days, start_date }).then(j<any>),
   budget: (id: string, budget: number) => post(`/api/trip/${id}/budget`, { budget }).then(j<Trip>),

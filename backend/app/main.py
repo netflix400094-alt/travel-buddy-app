@@ -216,6 +216,31 @@ def delete_trip(tid: str) -> dict:
     return {"ok": True}
 
 
+@app.post("/api/trip/{tid}/restore")
+async def restore_trip(tid: str, request: Request) -> dict:
+    """The phone/PC hands back its saved copy of a trip the restarted server no longer has."""
+    import json as _json
+
+    if not re.fullmatch(r"[0-9a-f]{12}", tid):
+        raise HTTPException(400, "bad trip id")
+    raw = await request.body()
+    if len(raw) > 3_000_000:
+        raise HTTPException(413, "trip copy too large")
+    try:
+        data = _json.loads(raw)
+    except ValueError:
+        raise HTTPException(400, "not JSON") from None
+    if not isinstance(data, dict) or data.get("id") != tid or not data.get("destination_text"):
+        raise HTTPException(400, "not a trip copy")
+    if memory.load_trip(tid):
+        return {"ok": True, "existed": True}
+    if data.get("status") == "running":
+        data["status"] = "ready"  # a copy taken mid-run would otherwise spin forever
+    data.pop("wikivoyage", None)
+    memory.restore_trip(tid, data)
+    return {"ok": True, "restored": True}
+
+
 @app.get("/api/trip/{tid}")
 def get_trip(tid: str) -> dict:
     return _public(_trip(tid))

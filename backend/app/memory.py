@@ -197,6 +197,15 @@ def new_trip(data: dict) -> str:
     return tid
 
 
+def restore_trip(tid: str, data: dict) -> bool:
+    """Put back a trip a device kept a copy of (the free cloud disk is wiped on restart). Never overwrites."""
+    now = time.time()
+    with _conn() as c:
+        n = c.execute("INSERT OR IGNORE INTO trips VALUES (?,?,?,?)",
+                      (tid, json.dumps(data, default=str), float(data.get("created") or now), now)).rowcount
+    return n > 0
+
+
 def load_trip(tid: str) -> dict | None:
     with _conn() as c:
         row = c.execute("SELECT data FROM trips WHERE id=?", (tid,)).fetchone()
