@@ -119,7 +119,8 @@ def _default_window(p: dict, sunrise: float, sunset: float) -> list[tuple[float,
     """Typical opening hours when a listing gives none, so a coffee-estate tour isn't booked for 6 PM."""
     n = (p.get("name") or "").lower()
     tags = set(p.get("tags") or [])
-    if re.search(r"estate|plantation|factory|tour|museum|gallery|palace|fort|tomb|caves?\b|zoo|aquarium|park\b|garden", n) or tags & {"museum", "estate", "tour", "coffee", "tea", "garden"}:
+    if (re.search(r"estate|plantation|factory|tour|museum|gallery|palace|fort|tomb|caves?\b|zoo|aquarium|park\b|garden", n)
+            or tags & {"museum", "estate", "tour", "coffee", "tea", "garden"} or p.get("kind_wd") in ("museum", "palace", "zoo", "cave")):
         return [(9.0, 17.5)]
     if re.search(r"national park|sanctuary|safari|reserve", n) or "wildlife" in tags:
         return [(6.5, 17.5)]
@@ -281,6 +282,13 @@ class ItineraryArchitect(Agent):
         n_target = min(len(pool), int(round(days * 3.6)) + 1)
         chosen = pool[:n_target]
         leftover = pool[n_target:]
+        if PLAN_OPTS.get("companions", True):
+            # a short stop right next to a chosen one comes along (Dhamek Stupa beside the Sarnath museum)
+            for q in list(leftover):
+                if q["_hours"] <= 1.0 and (q.get("score") or 0) >= 5.5 and any(
+                        haversine_km(q["lat"], q["lon"], c["lat"], c["lon"]) <= 0.4 for c in chosen):
+                    chosen.append(q)
+                    leftover.remove(q)
 
         # places a short walk/ride apart (Old Goa's churches, Leh's palace and stupa) travel as one unit, so a
         # day never visits half a cluster and comes back for the rest tomorrow
@@ -590,10 +598,18 @@ class ItineraryArchitect(Agent):
             (Places the first pass had to drop are still rescued into any day that fits.)"""
             return PLAN_OPTS["coherent"] and id(p) not in rescued and bool(results[di]["done"]) and centroid_dist(di, p) > 18 and p["_r"] > 8
 
+        def mate_days(p: dict) -> list[int]:
+            """Days that already visit a place a short walk from an out-of-town p: p belongs there or nowhere
+            (in town everything is near something, so town places may go on any day)."""
+            if p["_r"] <= 4.0:
+                return []
+            return [di for di in range(days) if any(haversine_km(p["lat"], p["lon"], x["lat"], x["lon"]) <= 1.5 for x in results[di]["done"])]
+
         for p in pending:
             placed = False
+            md = mate_days(p)
             for di in sorted(range(days), key=lambda d_: centroid_dist(d_, p)):
-                if off_course(di, p):
+                if off_course(di, p) or (md and di not in md):
                     continue
                 r = best_insert(di, results[di]["done"], p)
                 if r is not None:
@@ -603,6 +619,8 @@ class ItineraryArchitect(Agent):
             if not placed and (p.get("score") or 0) >= 7.5:
                 # swap out a clearly weaker place if that makes room
                 for di in sorted(range(days), key=lambda d_: centroid_dist(d_, p)):
+                    if md and di not in md:
+                        continue
                     weak = [x for x in results[di]["done"] if (x.get("score") or 0) <= (p.get("score") or 0) - 0.3]
                     for w in sorted(weak, key=lambda x: x.get("score") or 0)[:4]:  # weakest first; the weakest may not free enough time
                         r = best_insert(di, [x for x in results[di]["done"] if x is not w], p)
