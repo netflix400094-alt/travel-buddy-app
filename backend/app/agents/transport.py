@@ -73,10 +73,23 @@ class TransportPlanner(Agent):
         home = trip.get("home")
         if not home or not home.get("lat"):
             home = await geocode_one(trip.get("home_text") or "", hint=o.get("city") or o["name"]) if trip.get("home_text") else None
+            far = home and o.get("lat") and haversine_km(home["lat"], home["lon"], o["lat"], o["lon"]) > 120
+            if far:  # "Indiranagar" typed for a trip from Delhi: try it inside the trip's own start city first
+                retry = await geocode_one(f"{trip['home_text'].split(',')[0]}, {o.get('city') or o['name']}", hint=o.get("city") or o["name"])
+                if retry and haversine_km(retry["lat"], retry["lon"], o["lat"], o["lon"]) <= 120:
+                    home, far = retry, False
+            if far:
+                km_ = int(haversine_km(home["lat"], home["lon"], o["lat"], o["lon"]))
+                where = (home.get("city") or home.get("name") or "another city")
+                home = dict(o, note=f"Your home address points to {where}, {km_:,} km from {o['name']} where this trip starts, "
+                                     f"so routes start from {o['name']} city centre. Fix the address if that's wrong.")
+                ctx.log(self.name, home["note"], level="warn")
             if not home:
                 home = dict(o, note="Exact home not found; using city centre")
             trip["home"] = home
         hl, hn = (home["lat"], home["lon"]), (trip.get("home_text") or home.get("name") or "Home").split(",")[0].strip() or "Home"
+        if home.get("note"):
+            hn = f"{o['name']} centre"  # the typed address wasn't usable; don't label legs with it
         # the geocoder's "city" for New Delhi is "Chanakya Puri" (whose bus stand lookup lands in Puri, Odisha): use the typed city
         ocity = o["name"] if o.get("type") in ("city", "town", "administrative") or not o.get("city") else o["city"]
         dname = d["name"]
@@ -563,6 +576,7 @@ class TransportPlanner(Agent):
             "petrol": petrol,
             "forest_gate": gate[0]["name"] if gate else None,
             "chosen_id": (trip.get("transport") or {}).get("chosen_id"),
+            "home_note": home.get("note"),
         }
         ctx.log(self.name, f"{len(options)} options · best: {options[0]['title']} ₹{options[0]['cost_total']:,}")
         ctx.save()

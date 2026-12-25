@@ -112,6 +112,7 @@ export function TransportView({ trip, refresh }: { trip: any; refresh: () => voi
       {t?.options && (
         <Section kicker={`From ${trip.home_text || trip.home?.name || 'home'} · ${trip.travellers} traveller(s)`} title="Door-to-door options" icon={<span>🚦</span>}
           right={<div className="text-xs text-mist text-right">Petrol ≈ ₹{t.petrol}/L · hubs: {t.hubs?.bus_terminal}{t.hubs?.origin_station ? ` · ${t.hubs.origin_station}` : ''}{t.hubs?.dest_station ? ` → ${t.hubs.dest_station}` : ''}</div>}>
+          {t.home_note && <div className="mb-4 rounded-xl border border-amber-400/30 bg-amber-400/10 px-4 py-3 text-sm text-amber-100">📍 {t.home_note}</div>}
           <div className="space-y-4">
             {t.options.map((op: any) => <OptionCard key={op.id} op={op} trip={trip} onChoose={choose} chosen={t.chosen_id === op.id} busy={busy} />)}
           </div>
