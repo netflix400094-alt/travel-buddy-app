@@ -112,7 +112,7 @@ def _late(p: dict) -> bool:
     tags = set(p.get("tags") or [])
     if re.search(r"sunrise|morning", bt) and not re.search(r"sunset|evening", bt):
         return False
-    return bool(re.search(r"sunset|evening|dusk", bt) or "sunset" in tags or re.search(r"cruise", p.get("name", ""), re.I))
+    return bool(re.search(r"sunset|evening|dusk", bt) or "sunset" in tags or re.search(r"cruise|aarti|aarthi|arati", p.get("name", ""), re.I))
 
 
 def _default_window(p: dict, sunrise: float, sunset: float) -> list[tuple[float, float]]:
@@ -254,6 +254,8 @@ class ItineraryArchitect(Agent):
                 p["_win"] = []  # "inner chamber meditation 9:35-10:05" is one event's slot, not the opening hours
             if not p["_win"] and re.search(r"cruise", p["name"], re.I):
                 p["_win"] = [(17.0, 20.5)]  # river cruises sail around sunset
+            if re.search(r"\b(aarti|aarthi|arati)\b", p["name"], re.I):
+                p["_win"] = [(sunset + 0.25, sunset + 2.0)]  # the river aarti starts soon after sunset and is over in under an hour
             if not p["_win"]:
                 p["_win"] = _default_window(p, sunrise, sunset)
             p["_closed"] = _closed_days(p)

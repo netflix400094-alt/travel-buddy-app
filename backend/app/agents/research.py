@@ -172,6 +172,7 @@ def clean_best_time(v) -> str | None:
 
 _DINING = re.compile(r"\b(restaurant|cafe|café|dhaba|eatery|bistro|brewery|diner|kitchen|food court)\b", re.I)
 _NIGHT = re.compile(r"\b(night ?club|club|pub|bar|lounge|disco|casino)\b", re.I)
+_RITUAL = re.compile(r"\b(aarti|aarthi|arati|puja|pooja|prayer|ceremony|darshan|ghat|temple|mandir|gurudwara|church|mosque)\b", re.I)
 
 
 def place_kind(p: dict) -> str | None:
@@ -181,6 +182,8 @@ def place_kind(p: dict) -> str | None:
     fee = (p.get("entry_fee") or "").lower()
     if "cost for two" in fee or tags & {"dining", "restaurant", "cafe", "food"} and not tags & {"culture", "market", "heritage"} or _DINING.search(name):
         return "dining"
+    if _RITUAL.search(name) or tags & {"ritual", "spiritual", "religious", "temple"}:
+        return None  # the Ganga Aarti is an evening ceremony at the ghat, not a night out after dinner
     streety = re.search(r"\b(road|street|market|bazaar|mall|square|promenade)\b", name, re.I)
     if tags & {"nightlife", "clubbing", "party", "casino", "pub"} and not tags & {"beach", "water", "market", "culture", "shopping"} and not streety or _NIGHT.search(name):
         return "night"
