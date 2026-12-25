@@ -123,6 +123,9 @@ def _default_window(p: dict, sunrise: float, sunset: float) -> list[tuple[float,
         return [(9.0, 17.5)]
     if re.search(r"national park|sanctuary|safari|reserve", n) or "wildlife" in tags:
         return [(6.5, 17.5)]
+    if (re.search(r"stupa|ruins?\b|excavat|archaeolog|deer park|\bfort\b", n)
+            or p.get("kind_wd") in ("archaeological site", "historic site", "tomb") or tags & {"archaeology", "ruins"}):
+        return [(max(6.0, sunrise), sunset)]  # ASI sites shut at sunset (Dhamek Stupa is not a 7:52 PM stop)
     if re.search(r"falls|waterfall|peak|trek|view ?point|dam\b", n) or tags & {"waterfall", "trek"}:
         return [(max(6.0, sunrise), sunset)]
     return []
