@@ -401,6 +401,10 @@ async def wikidata_nearby(lat: float, lon: float, *, radius_km: int = 40, limit:
         if qid in seen or not name or re.fullmatch(r"Q\d+", name):
             continue
         seen.add(qid)
+        title_ = unquote(b["article"]["value"].rsplit("/", 1)[-1]).replace("_", " ")
+        if re.match(r"(list|lists|index|outline) of\b", title_, re.I) or re.match(
+                r"(?:\w+ )?(temples|churches|mosques|monuments|forts|ghats|lakes|beaches|museums|caves|waterfalls) (in|of)\b", name, re.I):
+            continue  # "Hindu temples in Varanasi" is a list article, not a place to visit
         kinds = {WD_TYPES.get(t.rsplit("/", 1)[-1]) for t in b.get("types", {}).get("value", "").split()} - {None}
         kind = next((k for k in _WD_PRIORITY if k in kinds), "attraction")
         try:

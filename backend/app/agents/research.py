@@ -215,7 +215,9 @@ _KIND_WORDS = {"falls": "falls", "fall": "falls", "waterfall": "falls", "waterfa
                "museum": "museum", "park": "park", "garden": "park", "church": "church", "basilica": "church", "cathedral": "church",
                "peak": "peak", "hill": "peak", "hills": "peak", "valley": "valley", "market": "market", "bazaar": "market",
                "monastery": "monastery", "gompa": "monastery", "cave": "cave", "caves": "cave", "island": "island", "mosque": "mosque",
-               "masjid": "mosque", "dargah": "mosque", "sanctuary": "park", "camp": "camp", "springs": "springs", "spring": "springs"}
+               "masjid": "mosque", "dargah": "mosque", "sanctuary": "park", "camp": "camp", "springs": "springs", "spring": "springs",
+               "temples": "temple", "churches": "church", "forts": "fort", "lakes": "lake", "beaches": "beach", "museums": "museum",
+               "palaces": "palace", "markets": "market", "gardens": "park", "monasteries": "monastery", "mosques": "mosque"}
 
 
 def _kinds_in(name: str) -> set[str]:
@@ -250,6 +252,24 @@ def near_duplicate(a: dict, b: dict, dest: str) -> bool:
         return False
     dw = set(re.findall(r"[a-z]+", dest.lower()))
     return bool({w for w in wa & wb if len(w) >= 6 and w not in _COMMON and w not in _KIND_WORDS and w not in dw})
+
+
+def town_pin_twin(p: dict, others: list[dict], dest: str, dlat: float | None, dlon: float | None) -> bool:
+    """'Pondicherry Beach' pinned on the town centre, with Promenade Beach 700 m away, is Promenade Beach:
+    a name that is only the town plus a kind word, whose pin is just the town's own centre, adds nothing
+    when a real place of that kind is close by."""
+    if dlat is None or not p.get("lat") or haversine_km(p["lat"], p["lon"], dlat, dlon) > 0.3:
+        return False
+    dw = set(re.findall(r"[a-z]+", dest.lower()))
+    for grp in places_tool._ALIASES:
+        if dw & grp:
+            dw |= grp
+    words = re.findall(r"[a-z]+", re.sub(r"\s*[,(].*$", "", p["name"].lower()))
+    kinds = _kinds_in(p["name"])
+    if not kinds or any(w not in dw and w not in _KIND_WORDS and w != "the" for w in words):
+        return False
+    return any(q is not p and q.get("lat") and _kinds_in(q["name"]) & kinds and haversine_km(p["lat"], p["lon"], q["lat"], q["lon"]) <= 2.5
+               for q in others)
 
 
 def same_place(a: str, b: str) -> bool:
@@ -660,6 +680,8 @@ class ReviewAnalyst(Agent):
         kept: list[dict] = []
         for p in places:  # the model sometimes flags its own duplicates; names can differ only in spelling
             if "duplicate" in (p.get("tags") or []) or any(same_place(p["name"], k["name"]) or near_duplicate(p, k, dest) for k in kept):
+                continue
+            if town_pin_twin(p, places, dest, d.get("lat"), d.get("lon")):
                 continue
             kept.append(p)
         places[:] = kept
